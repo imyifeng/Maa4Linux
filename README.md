@@ -8,7 +8,15 @@
 
 ## 状态
 
-调研阶段（research）。设计文档见 `docs/`。
+调研阶段（research）。
+
+## 文档
+
+- [调研总览（结论 / 路线 / MVP / 风险）](docs/research/00-summary.md)
+- [MaaCore 在 Linux 上的边界](docs/research/01-core-linux.md)
+- [WPF 客户端功能地图与移植判定](docs/research/02-feature-parity.md)
+- [GPUI 在 Linux 上的可行性（实测）](docs/research/03-gpui-linux.md)
+- [目标架构与实施计划](docs/research/04-architecture-plan.md)
 
 ## 许可证
 
