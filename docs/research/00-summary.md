@@ -1,0 +1,77 @@
+# 调研总览（阶段结论）
+
+日期：2026-12-08 · 基线：MaaAssistantArknights `main@e574b9d1e1`（v6.23.3 之后）
+
+## 1. 一句话结论
+
+**技术上可行，而且比预想的更省事**：MaaCore 的 Linux 构建、运行时依赖、截图/触控链路都是现成的
+（官方 release 直接提供 239 MB 的 Linux 运行时包），Rust 侧 `dlopen` 已实测跑通；
+真正的工作量不在"接核心"，而在 **UI 控件自建 + 系统集成 + 功能对齐**。
+
+## 2. 已实测验证的事实
+
+| 验证项 | 方法 | 结果 |
+| --- | --- | --- |
+| 官方 Linux 运行时可用 | 下载 `MAA-v6.23.3-linux-x86_64.tar.gz` 并解包 | 含 `libMaaCore.so`(154 MB) + 9 个依赖 `.so` + `resource/`(280 MB) + `maa` CLI + 头文件 |
+| Rust 能加载并驱动 core | `libloading` 探针 | `AsstGetVersion`=`v6.23.3`、`AsstLoadResource`=1（142 ms）、异步回调 JSON 正常、`AsstDestroy` 干净退出 |
+| 依赖不缺 | `ldd libMaaCore.so` | 0 个 not found（`$ORIGIN` RPATH） |
+| GPUI 能跑 | `gpui-pre 0.3.16` 探针 | KDE Wayland + NVIDIA 正常开窗、中文渲染正常、5000 行 `uniform_list` 流畅 |
+| 设备侧 | 读上游代码 + 文档 | AVD/Waydroid/redroid/远程 adb 均可用；MuMu/雷电/Win32 在 Linux 编译期就被排除 |
+
+## 3. 五个关键判断
+
+1. **核心与 UI 解耦是成立的**：客户端只需要 `libMaaCore.so` + `resource/` + 一个 adb。
+   没有 GUI 专用私有接口，所有 UI 需要的状态都通过 `SubTaskExtraInfo`/`TaskChainExtraInfo` 回调上报。
+2. **分发单元应当是"官方 Linux 运行时包"**：不要把 core 打进自己的二进制，也不要编译期链接。
+   客户端职责 = 下载/解压/校验/指路 + 资源增量更新。
+3. **GPUI 只给渲染层，不给控件**：输入框、下拉、表格、日志面板都要自己写（或引入第三方 `gpui-component`）。
+   这是最大的不确定性，建议先做一套 `ui-kit` 小组件再铺页面。
+4. **系统集成在 Linux 上全是"自己接"**：托盘（StatusNotifierItem）、通知（D-Bus）、
+   全局热键（X11 原生 / Wayland portal）、单实例、自启、防休眠。都有成熟 crate，但都不是 gpui 的事。
+5. **上游已有跨平台 GUI（MAAUnified / Avalonia），但选择不走那条路**（见 §4）。
+
+## 4. 路线决策（已定）
+
+| 方案 | 结论 |
+| --- | --- |
+| **Rust + GPUI 原生客户端（本项目）** | ✅ 采用 |
+| 打磨上游 MAAUnified（Avalonia/.NET） | ❌ 不采用。理由：项目尚不成熟（Linux 包只随 alpha/beta 发布、Stable 不发），且不希望与它共用技术路线 |
+| 继续用 maa-cli（无 GUI） | ❌ 不满足"要有客户端"的目标 |
+
+MAAUnified 仍然是有价值的**参考实现**：功能对齐矩阵（`Docs/testing/avalonia-parity-matrix.md`）、
+平台能力降级策略（`Docs/zh-cn/platform-capabilities.md`）、配置导入方案，都可以借鉴，但不复用其代码。
+
+## 5. MVP 建议
+
+| 优先级 | 范围 |
+| --- | --- |
+| P0（能用） | 连接页（adb 路径/地址/触控模式/连接测试）+ 一键长草 6 张卡（启动/理智/公招/基建/信用/领取）+ 日志面板 + 开始/停止 + 单实例 + 托盘/通知降级 |
+| P1（好用） | 一键长草全部 13 卡、界面设置（主题/语言）、更新页（core/资源版本 + 资源更新 + 公告）、启动/定时/热键 |
+| P2（对齐） | Copilot（作业列表/文件/剪贴板）、工具箱（公招/干员/仓库识别）、日报 |
+| 不做 | PC 端直连、模拟器管理、Overlay、WebAPI 远程控制、多配置档、成就/向导/彩蛋 |
+
+## 6. 主要风险
+
+| 风险 | 应对 |
+| --- | --- |
+| GPUI 破坏性升级 | 精确 pin `=0.3.16`，UI 控件层自己封装，季度升级 |
+| 自建控件工作量被低估 | 先做 `ui-kit`（Input/Select/Table/Checkbox/Toast）再做页面；日志面板/干员表统一 `uniform_list` |
+| Wayland 能力缺口（托盘/热键） | X11 走原生、Wayland 走 portal；全部失败时降级为"窗口内菜单 + 窗口内热键" |
+| 首启下载 239 MB core + 280 MB 资源 | 断点续传 + 进度/取消 + 镜像源 + 允许"指向本地已有 MAA 目录" |
+| 设备侧限制（Waydroid 无 input 事件、AVD 分辨率） | 连接页内置设备体检（分辨率/ADB/minitouch 可用性）并给出提示 |
+
+## 7. 文档索引
+
+- [`01-core-linux.md`](01-core-linux.md) —— MaaCore 的构建、分发、运行时约定、C API、控制器、Rust 绑定、资源更新 + 实测验证
+- [`02-feature-parity.md`](02-feature-parity.md) —— WPF 客户端功能地图、Windows 依赖 A/B/C 三分表、视觉还原清单
+- [`03-gpui-linux.md`](03-gpui-linux.md) —— GPUI 版本选型、实测结果、API 坑、能力缺口
+- [`04-architecture-plan.md`](04-architecture-plan.md) —— 目标架构、依赖策略、线程模型、分发与更新、里程碑
+
+## 8. 待决问题（需要拍板）
+
+1. **core 分发**：首启自动下载官方 tar.gz，还是允许用户指向本地 MAA 目录？两者都做的话，默认走哪个？
+2. **复用 maa-cli 的 crate**：`maa-sys` / `maa-core` 以 git 依赖 pin commit 复用，还是自己写一层薄 FFI？
+   （前者省事但引入对 maa-cli 仓库的版本耦合；后者约 600 行，可控）
+3. **i18n 首版范围**：只做 zh-CN + en-US，还是直接对齐上游 5 语言（2369 key 已有现成文案）？
+4. **分发形态**：便携 `tar.zst` 为主 + AUR/nix 为辅？是否需要 Flatpak（adb 与可写资源目录会麻烦）？
+5. **adb 策略**：依赖系统 `adb`（提示用户安装 `android-tools`），还是随包下载 `platform-tools`？
