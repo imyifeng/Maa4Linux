@@ -1,0 +1,11 @@
+[package]
+name = "maa"
+description = "Thin, UI-free wrapper around MaaCore loaded at runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+maa-sys.workspace = true
