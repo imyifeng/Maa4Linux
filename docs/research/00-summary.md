@@ -67,11 +67,21 @@ MAAUnified 仍然是有价值的**参考实现**：功能对齐矩阵（`Docs/te
 - [`03-gpui-linux.md`](03-gpui-linux.md) —— GPUI 版本选型、实测结果、API 坑、能力缺口
 - [`04-architecture-plan.md`](04-architecture-plan.md) —— 目标架构、依赖策略、线程模型、分发与更新、里程碑
 
-## 8. 待决问题（需要拍板）
+## 8. 决策记录（2026-12-10 已定）
 
-1. **core 分发**：首启自动下载官方 tar.gz，还是允许用户指向本地 MAA 目录？两者都做的话，默认走哪个？
-2. **复用 maa-cli 的 crate**：`maa-sys` / `maa-core` 以 git 依赖 pin commit 复用，还是自己写一层薄 FFI？
-   （前者省事但引入对 maa-cli 仓库的版本耦合；后者约 600 行，可控）
-3. **i18n 首版范围**：只做 zh-CN + en-US，还是直接对齐上游 5 语言（2369 key 已有现成文案）？
-4. **分发形态**：便携 `tar.zst` 为主 + AUR/nix 为辅？是否需要 Flatpak（adb 与可写资源目录会麻烦）？
-5. **adb 策略**：依赖系统 `adb`（提示用户安装 `android-tools`），还是随包下载 `platform-tools`？
+| # | 决策 | 备注 |
+| --- | --- | --- |
+| 1 | 产品定位：**自用优先**，架构不留自用捷径，做完再谈广泛兼容 | 见 ADR-0002 |
+| 2 | v0.1 范围：一键长草 **6 张卡** + 连接页 + 日志面板 + 开始/停止 | 进度见 [`ROADMAP.md`](../../ROADMAP.md) |
+| 3 | FFI：git 依赖 **`maa-sys`**（26 个现代 API，`libloading`）+ **自写上层**（生命周期/事件路由/目录） | 不用 `maa-core`：其 `USER_DIR` 是进程级 static，回调只给原始 JSON |
+| 4 | 运行时来源：**默认下载官方 Linux 包**，可切换为"指向已有 MAA 目录" | 见 ADR-0003 |
+| 5 | 开发设备：**AVD 为主**（Android 13 / x86_64 / 1280×720），Waydroid 备选 | 本机 `/dev/kvm` 可用 |
+| 6 | 界面：**布局与 WPF 一致**（位置、层级、交互），**样式自绘**并留主题空间 | 见 ADR-0002 |
+| 7 | i18n：先只做 zh-CN，但文案从第一天走 `t!()` + `i18n/zh-CN.json` | en-US 后续复用上游 key |
+| 8 | 默认主题 **Light**（与 WPF 一致），token 分 Light/Dark 两套；跟随系统放 M4 | |
+| 9 | 全局热键：v0.1 **只做窗口内热键**；X11 原生/portal 放 M4 | gpui 无热键 API |
+| 10 | 客户端自更新：v0.1 **不做**（手动换包）；core/资源更新必须做 | 已加载 `.so` 不能热替换 |
+| 11 | 配置：**自定义 JSON schema**；M4 提供"从 MAA 配置导入"入口 | 不做全量 `gui.json` 兼容 |
+| 12 | 运行时目录：独立 `~/.local/share/maa4linux/{core,resource}`，允许指向外部目录 | 见 ADR-0003 |
+
+待定（M4 前需拍板）：打包形态（`tar.zst` / AUR / Flatpak）、"跟随系统主题"的实现方式、是否做客户端自更新。

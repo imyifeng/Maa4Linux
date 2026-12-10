@@ -34,21 +34,29 @@
   `~/.config/maa4linux/config.json`，`~/.cache/maa4linux/`，`~/.local/state/maa4linux/{debug,cache}`。
   core 的 user dir 指向 state 目录（`debug/asst.log`、`cache/` 都落在那儿）。
 
-## 2. 依赖策略：复用 maa-cli 的 crate
+## 2. 依赖策略：maa-sys 作 FFI 声明 + 自写上层
 
 | 需求 | 方案 |
 | --- | --- |
-| FFI 绑定 | `maa-sys`（git 依赖，pin commit）——libloading 运行时加载 + `link!` 宏 |
-| 安全封装 + 回调生命周期 | `maa-core`（git 依赖）——`Assistant`/`TaskHandle`/回调 Box |
-| XDG 目录 | 自己实现（只用 4 条路径，避免被 `com.loong.maa` 目录名绑死） |
-| core/resource 安装与增量更新 | 参考 `maa-installer`，必要时 vendor 其 `maa_api`/`http` 逻辑 |
-| 任务参数类型 | `maa-types` / `maa-value`（可选，先手写 JSON 更可控） |
+| FFI 声明 | `maa-sys`（git 依赖 pin commit）——覆盖 26 个现代 API，默认 `runtime` feature 用 `libloading`，`link!` 宏处理平台差异 |
+| Assistant 生命周期 / 回调路由 | **自己写**（约 300 行）：`AsstDestroy` 前保住 callback、回调线程→事件通道、`what` 字段路由 |
+| 用户目录 / 运行时目录 | 自己实现（独立 `maa4linux` 命名空间，不绑 `com.loong.maa`） |
+| core/resource 安装与增量更新 | 参考 `maa-installer` 的 ETag 增量与 MirrorChyan 逻辑，按需 vendor |
+| 任务参数 | 手写结构化类型 + `serde_json`（只覆盖我们用到的字段） |
 
-理由：FFI + 回调生命周期是**最容易写错**的部分（`AsstDestroy` 前必须保住 callback 对象、回调线程 join 顺序），
-官方实现已验证；自己重写没有收益。代价：AGPL 传染（本项目同 license，无冲突）+ 需 pin commit。
+为什么不用 `maa-core`：`USER_DIR` 是进程级 `static`（多实例/可切换目录都受限于此），`Callback` 只给
+`MessageKind` + 原始 JSON，`AsstAppendTask` 的返回语义也被包装成 `Result`。它适合 CLI 的单实例场景，
+不适合"连接页可能反复重连、UI 需要按 `what` 精细路由"的 GUI。
 
-前置验证：`cargo add --git https://github.com/MaaAssistantArknights/maa-cli maa-core` 能解析 workspace
-内 path 依赖（cargo 会拉整个仓库）。
+前置验证（已完成）：`maa-core = { git = "...", rev = "0a2b85d7" }` 能解析 workspace 内 path 依赖并编译通过
+（5 s），说明 git 依赖路径可行；我们只用同一仓库的 `maa-sys`。
+
+## 2.1 已定的工程约定
+
+- 主题：token 分 Light/Dark，默认 Light；样式自绘，布局对齐 WPF（按钮位置、分区、信息层级）。
+- i18n：`t!()` + `i18n/zh-CN.json`，先只做中文。
+- 热键：v0.1 仅窗口内；X11 原生 / Wayland portal 放 M4。
+- 更新：core 与资源必须能更新；客户端本体 v0.1 手动换包。
 
 ## 3. 线程与状态模型
 
