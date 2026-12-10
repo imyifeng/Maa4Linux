@@ -9,8 +9,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -23,6 +24,51 @@ const ASSET_PATH: &str = "/MAA-v1.2.3-linux-x86_64.tar.gz";
 // ---------------------------------------------------------------------------
 // Fixture package
 // ---------------------------------------------------------------------------
+
+/// A loadable `libMaaCore.so` fixture.
+///
+/// `runtime install` must dlopen the freshly installed core and read
+/// `AsstGetVersion`, so every successful install test needs a real shared
+/// object. Compile a tiny stub once per test binary instead of shipping an
+/// architecture-specific binary in the repository.
+fn core_stub() -> &'static [u8] {
+    static STUB: OnceLock<Vec<u8>> = OnceLock::new();
+    STUB.get_or_init(|| {
+        let directory =
+            std::env::temp_dir().join(format!("maa4linux-core-stub-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("stub directory");
+        let source = directory.join("stub.c");
+        fs::write(&source, CORE_STUB_SOURCE).expect("stub source");
+        let library = directory.join("libMaaCore.so");
+
+        let output = Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&library)
+            .arg(&source)
+            .output()
+            .expect("cc is required for the install integration tests");
+        assert!(
+            output.status.success(),
+            "cannot compile the core stub: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        fs::read(&library).expect("stub library")
+    })
+}
+
+const CORE_STUB_SOURCE: &str = r#"
+const char *AsstGetVersion(void) { return "v1.2.3"; }
+#define STUB(name) void name(void) {}
+STUB(AsstAppendTask) STUB(AsstAsyncClick) STUB(AsstAsyncConnect)
+STUB(AsstAsyncScreencap) STUB(AsstBackToHome) STUB(AsstConnected)
+STUB(AsstCreate) STUB(AsstCreateEx) STUB(AsstDestroy) STUB(AsstGetImage)
+STUB(AsstGetImageBgr) STUB(AsstGetNullSize) STUB(AsstGetTasksList)
+STUB(AsstGetUUID) STUB(AsstLoadResource) STUB(AsstLog) STUB(AsstRunning)
+STUB(AsstSetConnectionExtras) STUB(AsstSetInstanceOption)
+STUB(AsstSetStaticOption) STUB(AsstSetTaskParams) STUB(AsstSetUserDir)
+STUB(AsstStart) STUB(AsstStop)
+"#;
 
 fn fixture_package(core: &[u8]) -> Vec<u8> {
     let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -319,7 +365,7 @@ fn install_command(env: &TestEnv, server: &TestServer) -> std::process::Command 
 
 #[test]
 fn downloads_verifies_and_installs_a_runtime() {
-    let server = TestServer::start(fixture_package(b"fixture core"));
+    let server = TestServer::start(fixture_package(core_stub()));
     let env = TestEnv::new();
 
     let output = run(&mut install_command(&env, &server));
@@ -332,7 +378,7 @@ fn downloads_verifies_and_installs_a_runtime() {
 
     assert_eq!(
         fs::read(env.runtime_root().join("libMaaCore.so")).expect("library"),
-        b"fixture core"
+        core_stub()
     );
     assert!(
         env.runtime_root()
@@ -362,7 +408,7 @@ fn downloads_verifies_and_installs_a_runtime() {
 
 #[test]
 fn resumes_a_partial_download_with_a_range_request() {
-    let package = fixture_package(b"fixture core");
+    let package = fixture_package(core_stub());
     let server = TestServer::start(package.clone());
     let env = TestEnv::new();
 
@@ -387,7 +433,7 @@ fn resumes_a_partial_download_with_a_range_request() {
 
 #[test]
 fn a_missing_asset_exits_4_with_a_next_step() {
-    let server = TestServer::start(fixture_package(b"fixture core"));
+    let server = TestServer::start(fixture_package(core_stub()));
     server.set_asset_mode(AssetMode::Missing);
     let env = TestEnv::new();
 
@@ -402,7 +448,7 @@ fn a_missing_asset_exits_4_with_a_next_step() {
 
 #[test]
 fn an_unreachable_release_index_exits_4() {
-    let server = TestServer::start(fixture_package(b"fixture core"));
+    let server = TestServer::start(fixture_package(core_stub()));
     server.set_release_status(404);
     let env = TestEnv::new();
 
@@ -416,7 +462,7 @@ fn an_unreachable_release_index_exits_4() {
 
 #[test]
 fn an_interrupted_download_keeps_the_part_file_and_resumes_on_rerun() {
-    let package = fixture_package(b"fixture core");
+    let package = fixture_package(core_stub());
     let server = TestServer::start(package.clone());
     let env = TestEnv::new();
 
@@ -458,7 +504,7 @@ fn a_corrupt_package_is_rejected_and_the_old_runtime_survives() {
     command.arg("--force");
     let output = run(&mut command);
 
-    assert_eq!(output.status.code(), Some(3), "stderr: {}", stderr(&output));
+    assert_eq!(output.status.code(), Some(4), "stderr: {}", stderr(&output));
     assert!(stderr(&output).contains("损坏"), "{}", stderr(&output));
     assert_eq!(
         fs::read(env.runtime_root().join("lib").join("libMaaCore.so")).expect("old library"),
@@ -473,7 +519,7 @@ fn a_corrupt_package_is_rejected_and_the_old_runtime_survives() {
 
 #[test]
 fn an_installed_runtime_is_skipped_without_touching_the_network() {
-    let server = TestServer::start(fixture_package(b"fixture core"));
+    let server = TestServer::start(fixture_package(core_stub()));
     let env = TestEnv::new();
     env.create_usable_runtime("v6.23.3");
 
@@ -490,7 +536,7 @@ fn an_installed_runtime_is_skipped_without_touching_the_network() {
 
 #[test]
 fn force_reinstalls_over_the_existing_runtime() {
-    let server = TestServer::start(fixture_package(b"fixture core"));
+    let server = TestServer::start(fixture_package(core_stub()));
     let env = TestEnv::new();
     env.create_usable_runtime("v0.0.1");
     assert_eq!(
@@ -510,7 +556,7 @@ fn force_reinstalls_over_the_existing_runtime() {
 
     assert_eq!(
         fs::read(env.runtime_root().join("libMaaCore.so")).expect("new"),
-        b"fixture core"
+        core_stub()
     );
     assert!(
         !env.runtime_root().join("lib").exists(),
@@ -530,7 +576,7 @@ fn from_an_existing_directory_links_instead_of_copying() {
     let env = TestEnv::new();
     let source = env.root().join("existing-maa");
     fs::create_dir_all(source.join("lib")).expect("lib");
-    fs::write(source.join("lib").join("libMaaCore.so"), b"user core").expect("lib");
+    fs::write(source.join("lib").join("libMaaCore.so"), core_stub()).expect("lib");
     fs::create_dir_all(source.join("resource").join("tasks")).expect("tasks");
     fs::write(
         source.join(".installed.json"),
@@ -553,16 +599,16 @@ fn from_an_existing_directory_links_instead_of_copying() {
     );
     assert_eq!(
         fs::read(env.runtime_root().join("lib").join("libMaaCore.so")).expect("linked core"),
-        b"user core"
+        core_stub()
     );
-    assert_eq!(metadata(&env)["version"], "v6.23.3");
+    assert_eq!(metadata(&env)["version"], "v1.2.3");
 }
 
 #[test]
 fn from_a_local_archive_installs_without_network_access() {
     let env = TestEnv::new();
     let archive = env.root().join(PACKAGE);
-    fs::write(&archive, fixture_package(b"local core")).expect("local package");
+    fs::write(&archive, fixture_package(core_stub())).expect("local package");
 
     let output = run(env
         .command()
@@ -576,7 +622,7 @@ fn from_a_local_archive_installs_without_network_access() {
     );
     assert_eq!(
         fs::read(env.runtime_root().join("libMaaCore.so")).expect("core"),
-        b"local core"
+        core_stub()
     );
 
     let metadata = metadata(&env);
