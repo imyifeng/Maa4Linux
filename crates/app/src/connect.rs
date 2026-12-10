@@ -107,6 +107,7 @@ pub(crate) fn spawn_session(config: &Config, layout: &RuntimeLayout) -> Result<S
         lib_path,
         resource_parent,
         user_dir: layout.user_dir(),
+        cpu_ocr: config.core.cpu_ocr,
         kill_adb_on_exit: config.connection.kill_adb_on_exit,
     }))))
 }

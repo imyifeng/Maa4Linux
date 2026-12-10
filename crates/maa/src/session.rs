@@ -315,6 +315,9 @@ pub struct CoreConfig {
     pub resource_parent: PathBuf,
     /// Directory passed to `AsstSetUserDir`.
     pub user_dir: PathBuf,
+    /// `AsstSetStaticOption(CpuOCR)`: run OCR on the CPU. Must be set after
+    /// `AsstSetUserDir` and before `AsstLoadResource`.
+    pub cpu_ocr: bool,
     /// `AsstInstanceOptionKey::KillAdbOnExit`: let MaaCore stop the adb server
     /// when the assistant is destroyed.
     pub kill_adb_on_exit: bool,
@@ -1166,6 +1169,23 @@ impl RealCore {
             return Err(format!(
                 "AsstSetUserDir({}) returned {ok}",
                 config.user_dir.display()
+            ));
+        }
+
+        // `StaticOptionKey::CpuOCR` from MaaCore's `AsstTypes.h`. The C API
+        // takes the value as a string; "1" means enabled. Static options must
+        // be set after `AsstSetUserDir` and before `AsstLoadResource`.
+        const STATIC_OPTION_CPU_OCR: i32 = 1;
+        let cpu_ocr = if config.cpu_ocr { c"1" } else { c"0" };
+        // SAFETY: the core library is loaded, and this runs before
+        // `AsstLoadResource` as the core requires for static options.
+        let ok = unsafe {
+            maa_sys::binding::AsstSetStaticOption(STATIC_OPTION_CPU_OCR, cpu_ocr.as_ptr())
+        };
+        if ok != 1 {
+            return Err(format!(
+                "AsstSetStaticOption(CpuOCR, {}) returned {ok}",
+                cpu_ocr.to_string_lossy()
             ));
         }
 

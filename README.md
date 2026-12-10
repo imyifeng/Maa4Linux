@@ -72,7 +72,8 @@ export MAA4LINUX_DATA_DIR=$PWD/.dev/e2e
 ```
 
 配置在 `$XDG_CONFIG_HOME/maa4linux/config.json`（默认 `~/.config/maa4linux/config.json`），
-schema v1；缺字段用默认值，未知字段保留。
+schema v1；缺字段用默认值，未知字段保留。`core.cpu_ocr`（默认 `true`）控制初始化时的
+`AsstSetStaticOption(CpuOCR)`：没有 GPU OCR 依赖时保持开启。
 
 常用环境变量：
 
