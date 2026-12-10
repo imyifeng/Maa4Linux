@@ -66,6 +66,7 @@ export MAA4LINUX_DATA_DIR=$PWD/.dev/e2e
 │   ├── resource/           # 任务、模板、OCR 模型
 │   └── .installed.json     # 版本（安装后从核心读取）、来源、安装时间
 ├── downloads/              # 官方 tar.gz 与 .part 续传文件（安装后可删）
+├── logs.json               # `logs -f` 的续读偏移
 └── user/                   # AsstSetUserDir 的目标
     ├── cache/
     └── debug/asst.log      # 核心日志（64 MB 轮转）
