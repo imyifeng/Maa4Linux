@@ -315,6 +315,9 @@ pub struct CoreConfig {
     pub resource_parent: PathBuf,
     /// Directory passed to `AsstSetUserDir`.
     pub user_dir: PathBuf,
+    /// `AsstSetStaticOption(CpuOCR)`: run OCR on the CPU. Must be set after
+    /// `AsstSetUserDir` and before `AsstLoadResource`.
+    pub cpu_ocr: bool,
     /// `AsstInstanceOptionKey::KillAdbOnExit`: let MaaCore stop the adb server
     /// when the assistant is destroyed.
     pub kill_adb_on_exit: bool,
@@ -448,17 +451,15 @@ impl Session {
         }
     }
 
-    /// Stop the actor without waiting for core teardown.
+    /// Stop the actor, joining its teardown.
     ///
-    /// The detached thread keeps the [`Core`] guard alive until it finishes,
-    /// and [`Core::load`] refuses to replace a still-loaded library, so this
-    /// cannot unload code the actor is executing. Use it only when the process
-    /// is about to exit (a forced Ctrl-C or a stuck stop).
+    /// Joining is what runs `AsstDestroy` and therefore joins MaaCore's own
+    /// callback thread. The library itself is never unloaded ([`Core::load`]
+    /// refuses to replace a still-loaded library), so a late callback cannot
+    /// run into unmapped code. Use it only when the process is about to exit
+    /// (a forced Ctrl-C or a stuck stop).
     pub fn abort(&mut self) {
-        let _ = self.commands.send(ActorCommand::Shutdown);
-        self.close_events();
-        // Dropping the JoinHandle detaches the actor.
-        self.join.take();
+        self.shutdown();
     }
 
     fn close_events(&mut self) {
@@ -584,6 +585,7 @@ struct PendingRun {
     failures: Vec<String>,
     last_subtask_error: Option<(String, String)>,
     stopping: bool,
+    started_at: Instant,
 }
 
 struct Actor {
@@ -793,6 +795,7 @@ impl Actor {
             failures: Vec::new(),
             last_subtask_error: None,
             stopping: false,
+            started_at: Instant::now(),
         });
         self.next_connection_check = Some(Instant::now() + POLL_INTERVAL);
         let _ = reply.send(Ok(RunStarted { task_ids }));
@@ -988,7 +991,7 @@ fn observe_run(run: &mut PendingRun, event: &CoreEvent, outcome: &mut Option<Run
     }
 
     match event.kind {
-        EventKind::SubTask if event.msg_id == 20000 => {
+        EventKind::SubTask if event.msg_id == crate::events::SUB_TASK_ERROR => {
             // SubTaskError: the most useful text is the failed node and the
             // optional why (MaaCore only sends why for some nodes). Prefer
             // `details.task` (the resource task, e.g. `StartUpBegin`) over
@@ -998,12 +1001,15 @@ fn observe_run(run: &mut PendingRun, event: &CoreEvent, outcome: &mut Option<Run
                 run.last_subtask_error = Some((subtask, event.why.clone()));
             }
         }
-        EventKind::TaskChain if event.msg_id == 10000 => {
-            run.failures
-                .push(failure_reason(event, run.last_subtask_error.as_ref()));
+        EventKind::TaskChain if event.msg_id == crate::events::TASK_CHAIN_ERROR => {
+            run.failures.push(failure_reason(
+                event,
+                run.last_subtask_error.as_ref(),
+                run.started_at.elapsed(),
+            ));
             run.last_subtask_error = None;
         }
-        EventKind::TaskChain if event.msg_id == 10004 => {
+        EventKind::TaskChain if event.msg_id == crate::events::TASK_CHAIN_STOPPED => {
             // TaskChainStopped: a user stop, or the core tearing the queue
             // down after an exception (no AllTasksCompleted follows then).
             *outcome = Some(if run.stopping || run.failures.is_empty() {
@@ -1052,10 +1058,21 @@ fn subtask_name(event: &CoreEvent) -> String {
         .to_owned()
 }
 
-/// Compose the failure line from what the core actually said. MaaCore sends
-/// no `why` for ordinary start-up timeouts, so `StartUp` failures get the
-/// phrase the ticket asks for, plus the last sub-task as evidence.
-fn failure_reason(event: &CoreEvent, last_subtask: Option<&(String, String)>) -> String {
+/// Minimum wall-clock time before a `StartUp` failure without a core `why`
+/// is described as a start-up timeout. MaaCore's own start-up timeout was
+/// observed around 111 s; anything faster is a different failure.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Compose the failure line from what the core actually said.
+///
+/// A core-provided `why` (or `details.error`) always wins. The ticket's
+/// "等待主界面超时" wording is only used for `StartUp` when the core gave no
+/// reason *and* the chain really ran for at least [`STARTUP_TIMEOUT`].
+fn failure_reason(
+    event: &CoreEvent,
+    last_subtask: Option<&(String, String)>,
+    elapsed: Duration,
+) -> String {
     let chain = raw_str(event, "taskchain");
     let chain = if chain.is_empty() { "任务链" } else { chain };
 
@@ -1071,7 +1088,7 @@ fn failure_reason(event: &CoreEvent, last_subtask: Option<&(String, String)>) ->
     }
 
     if detail.is_empty() {
-        if chain == "StartUp" {
+        if chain == "StartUp" && elapsed >= STARTUP_TIMEOUT {
             detail.push_str("等待主界面超时");
             if let Some((subtask, _)) = last_subtask.filter(|(subtask, _)| !subtask.is_empty()) {
                 detail.push_str(&format!("（最后子任务: {subtask}）"));
@@ -1166,6 +1183,23 @@ impl RealCore {
             return Err(format!(
                 "AsstSetUserDir({}) returned {ok}",
                 config.user_dir.display()
+            ));
+        }
+
+        // `StaticOptionKey::CpuOCR` from MaaCore's `AsstTypes.h`. The C API
+        // takes the value as a string; "1" means enabled. Static options must
+        // be set after `AsstSetUserDir` and before `AsstLoadResource`.
+        const STATIC_OPTION_CPU_OCR: i32 = 1;
+        let cpu_ocr = if config.cpu_ocr { c"1" } else { c"0" };
+        // SAFETY: the core library is loaded, and this runs before
+        // `AsstLoadResource` as the core requires for static options.
+        let ok = unsafe {
+            maa_sys::binding::AsstSetStaticOption(STATIC_OPTION_CPU_OCR, cpu_ocr.as_ptr())
+        };
+        if ok != 1 {
+            return Err(format!(
+                "AsstSetStaticOption(CpuOCR, {}) returned {ok}",
+                cpu_ocr.to_string_lossy()
             ));
         }
 
@@ -2204,7 +2238,7 @@ mod tests {
     }
 
     #[test]
-    fn run_reports_a_startup_timeout_with_the_core_context() {
+    fn run_does_not_claim_a_startup_timeout_that_did_not_happen() {
         let core = FakeCore {
             start_events: vec![
                 CoreEvent::from_message(10001, r#"{"taskchain":"StartUp","taskid":1}"#),
@@ -2228,8 +2262,36 @@ mod tests {
             panic!("expected Failed, got {outcome:?}");
         };
         assert_eq!(reasons.len(), 1, "{reasons:?}");
-        assert!(reasons[0].contains("等待主界面超时"), "{reasons:?}");
+        assert!(!reasons[0].contains("等待主界面超时"), "{reasons:?}");
         assert!(reasons[0].contains("StartUpBegin"), "{reasons:?}");
+    }
+
+    #[test]
+    fn failure_reason_prefers_the_core_why_over_the_timeout_phrase() {
+        let event = CoreEvent::from_message(
+            10000,
+            r#"{"taskchain":"StartUp","taskid":1,"why":"游戏未安装"}"#,
+        );
+        let reason = failure_reason(
+            &event,
+            Some(&("StartUpBegin".to_owned(), String::new())),
+            STARTUP_TIMEOUT,
+        );
+        assert_eq!(reason, "StartUp: 游戏未安装");
+    }
+
+    #[test]
+    fn failure_reason_uses_the_timeout_phrase_only_after_the_threshold() {
+        let event = CoreEvent::from_message(10000, r#"{"taskchain":"StartUp","taskid":1}"#);
+        let last = ("StartUpBegin".to_owned(), String::new());
+
+        let timed_out = failure_reason(&event, Some(&last), STARTUP_TIMEOUT);
+        assert!(timed_out.contains("等待主界面超时"), "{timed_out}");
+        assert!(timed_out.contains("StartUpBegin"), "{timed_out}");
+
+        let quick = failure_reason(&event, Some(&last), Duration::from_secs(1));
+        assert!(!quick.contains("等待主界面超时"), "{quick}");
+        assert!(quick.contains("未能在时限内完成"), "{quick}");
     }
 
     #[test]

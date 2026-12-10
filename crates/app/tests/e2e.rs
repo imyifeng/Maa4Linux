@@ -24,9 +24,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_maa4linux");
+mod common;
 
 /// Upper bound for the whole `StartUp` run. MaaCore's own wait for the main
 /// screen is shorter; this only guards against a hung process.
@@ -54,42 +53,25 @@ fn serial() -> Option<String> {
 }
 
 struct E2e {
-    directory: TempDir,
-    config_home: PathBuf,
-    home: PathBuf,
-    data_dir: PathBuf,
-    runtime_root: PathBuf,
+    env: common::TestEnv,
 }
 
 impl E2e {
     fn new() -> Self {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let base = directory.path();
-
-        Self {
-            config_home: base.join("config"),
-            home: base.join("home"),
-            data_dir: base.join("data"),
-            runtime_root: find_runtime(),
-            directory,
-        }
+        let mut env = common::TestEnv::new();
+        let data_dir = env.root().join("data");
+        env.use_data_dir(&data_dir);
+        env.use_runtime_root(find_runtime());
+        Self { env }
     }
 
     fn root(&self) -> &Path {
-        self.directory.path()
+        self.env.root()
     }
 
     /// A device-free child: no inherited config, logs, or runtime overrides.
     fn command(&self) -> Command {
-        let mut command = Command::new(BIN);
-        command
-            .env("XDG_CONFIG_HOME", &self.config_home)
-            .env("XDG_DATA_HOME", self.data_dir.join("xdg-data"))
-            .env("HOME", &self.home)
-            .env("MAA4LINUX_DATA_DIR", &self.data_dir)
-            .env("MAA4LINUX_RUNTIME_ROOT", &self.runtime_root)
-            .env_remove("MAA4LINUX_RELEASE_API");
-        command
+        self.env.command()
     }
 
     fn write_stdout(&self, name: &str) -> (PathBuf, File) {

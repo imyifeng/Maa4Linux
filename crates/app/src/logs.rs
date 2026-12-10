@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::AppError;
 use crate::cli::LogsArgs;
@@ -23,43 +23,50 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 pub fn run(args: LogsArgs) -> Result<(), AppError> {
     let env = Env::from_process();
-    let path = log_path(&env.data_root()?);
+    let data_root = env.data_root()?;
+    let path = log_path(&data_root);
 
     if !args.follow && !path.is_file() {
         return Err(AppError::LogMissing { path });
     }
 
-    let mut tailer = Tailer::new(path.clone());
-    let printer = Printer { json: args.json };
-
-    if !args.follow {
-        let lines = tailer.poll(true).map_err(|source| AppError::Log {
-            path: path.clone(),
-            source,
-        })?;
-        return printer.print_all(&lines).map_err(|source| AppError::Log {
-            path: path.clone(),
-            source,
-        });
+    let printer = LogPrinter { json: args.json };
+    if args.follow {
+        let tailer = Tailer::with_state(path.clone(), follow_state_path(&data_root));
+        return follow_log(tailer, printer, &path);
     }
 
+    let mut tailer = Tailer::new(path.clone());
+    let lines = tailer.poll(true).map_err(|source| AppError::Log {
+        path: path.clone(),
+        source,
+    })?;
+    printer
+        .print_all(&lines)
+        .map_err(|source| AppError::Log { path, source })
+}
+
+fn follow_log(mut tailer: Tailer, printer: LogPrinter, path: &Path) -> Result<(), AppError> {
     loop {
         let lines = tailer.poll(false).map_err(|source| AppError::Log {
-            path: path.clone(),
+            path: path.to_path_buf(),
             source,
         })?;
         if let Err(source) = printer.print_all(&lines) {
-            return Err(AppError::Log { path, source });
+            return Err(AppError::Log {
+                path: path.to_path_buf(),
+                source,
+            });
         }
         thread::sleep(POLL_INTERVAL);
     }
 }
 
-struct Printer {
+struct LogPrinter {
     json: bool,
 }
 
-impl Printer {
+impl LogPrinter {
     fn print_all(&self, lines: &[String]) -> io::Result<()> {
         if lines.is_empty() {
             return Ok(());
@@ -124,6 +131,12 @@ pub struct Tailer {
     offset: u64,
     inode: Option<u64>,
     pending: Vec<u8>,
+    /// When set, the last consumed position is persisted here so the next
+    /// `logs -f` invocation continues where the previous one stopped.
+    state_path: Option<PathBuf>,
+    /// `(inode, offset)` restored from `state_path`, applied when the file is
+    /// opened and discarded when it does not describe the current file.
+    restore: Option<(u64, u64)>,
 }
 
 impl Tailer {
@@ -134,6 +147,24 @@ impl Tailer {
             offset: 0,
             inode: None,
             pending: Vec::new(),
+            state_path: None,
+            restore: None,
+        }
+    }
+
+    /// Like [`Tailer::new`], but resume from (and persist to) `state_path`.
+    pub fn with_state(path: impl Into<PathBuf>, state_path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let state_path = state_path.into();
+        let restore = read_follow_state(&state_path, &path);
+        Self {
+            path,
+            file: None,
+            offset: 0,
+            inode: None,
+            pending: Vec::new(),
+            state_path: Some(state_path),
+            restore,
         }
     }
 
@@ -143,12 +174,16 @@ impl Tailer {
     /// one-shot read); while following, partial lines stay buffered.
     pub fn poll(&mut self, flush_partial: bool) -> io::Result<Vec<String>> {
         let mut lines = Vec::new();
+        let before = (self.inode, self.offset);
 
         self.detect_rotation(&mut lines)?;
         self.open_if_missing()?;
         self.reset_after_truncation()?;
         self.read_available(&mut lines, flush_partial)?;
 
+        if (self.inode, self.offset) != before {
+            self.save_state();
+        }
         Ok(lines)
     }
 
@@ -184,14 +219,45 @@ impl Tailer {
         match File::open(&self.path) {
             Ok(file) => {
                 let inode = file.metadata()?.ino();
+                let length = file.metadata()?.len();
                 self.inode = Some(inode);
-                self.offset = 0;
+                self.offset = match self.restore.take() {
+                    // Only resume when it is the same file and it was not
+                    // truncated or replaced since the state was written.
+                    Some((saved_inode, saved_offset))
+                        if saved_inode == inode && saved_offset <= length =>
+                    {
+                        saved_offset
+                    }
+                    _ => 0,
+                };
                 self.file = Some(file);
                 self.pending.clear();
                 Ok(())
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
+        }
+    }
+
+    fn save_state(&self) {
+        let Some(state_path) = &self.state_path else {
+            return;
+        };
+        let Some(inode) = self.inode else {
+            return;
+        };
+        // Do not persist a partial line: the next invocation should read it
+        // again from its start.
+        let offset = self.offset.saturating_sub(self.pending.len() as u64);
+        let document = json!({
+            "path": self.path.to_string_lossy(),
+            "inode": inode,
+            "offset": offset,
+        });
+        let temporary = state_path.with_extension("tmp");
+        if fs::write(&temporary, document.to_string()).is_ok() {
+            let _ = fs::rename(&temporary, state_path);
         }
     }
 
@@ -255,6 +321,24 @@ impl Tailer {
 /// Location used by `logs`, exposed for tests and error messages.
 pub fn log_path(data_root: &Path) -> PathBuf {
     data_root.join("user").join("debug").join("asst.log")
+}
+
+/// Follow offset persisted across `logs -f` invocations.
+pub fn follow_state_path(data_root: &Path) -> PathBuf {
+    data_root.join("logs.json")
+}
+
+fn read_follow_state(state_path: &Path, log_path: &Path) -> Option<(u64, u64)> {
+    let text = fs::read_to_string(state_path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let path = value.get("path")?.as_str()?;
+    if Path::new(path) != log_path {
+        return None;
+    }
+    Some((
+        value.get("inode")?.as_u64()?,
+        value.get("offset")?.as_u64()?,
+    ))
 }
 
 #[cfg(test)]
@@ -391,5 +475,78 @@ mod tests {
             log_path(Path::new("/data")),
             Path::new("/data/user/debug/asst.log")
         );
+        assert_eq!(
+            follow_state_path(Path::new("/data")),
+            Path::new("/data/logs.json")
+        );
+    }
+
+    #[test]
+    fn follow_state_resumes_where_the_previous_run_stopped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("asst.log");
+        let state = dir.path().join("logs.json");
+        fs::write(&path, "one\ntwo\n").expect("write");
+
+        let mut first = Tailer::with_state(&path, &state);
+        assert_eq!(first.poll(false).expect("first poll"), ["one", "two"]);
+        drop(first);
+
+        append(&path, "three\n");
+        let mut second = Tailer::with_state(&path, &state);
+        assert_eq!(second.poll(false).expect("resumed poll"), ["three"]);
+        assert!(second.poll(false).expect("idle poll").is_empty());
+    }
+
+    #[test]
+    fn follow_state_restarts_from_zero_when_the_file_was_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("asst.log");
+        let state = dir.path().join("logs.json");
+        fs::write(&path, "old\n").expect("write");
+
+        let mut first = Tailer::with_state(&path, &state);
+        assert_eq!(first.poll(false).expect("first poll"), ["old"]);
+        drop(first);
+
+        fs::remove_file(&path).expect("remove");
+        fs::write(&path, "replacement\n").expect("write replacement");
+        let mut second = Tailer::with_state(&path, &state);
+        assert_eq!(
+            second.poll(false).expect("replacement poll"),
+            ["replacement"]
+        );
+    }
+
+    #[test]
+    fn follow_state_restarts_after_truncation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("asst.log");
+        let state = dir.path().join("logs.json");
+        fs::write(&path, "one\ntwo\n").expect("write");
+
+        let mut first = Tailer::with_state(&path, &state);
+        assert_eq!(first.poll(false).expect("first poll"), ["one", "two"]);
+        drop(first);
+
+        fs::write(&path, "new\n").expect("truncate");
+        let mut second = Tailer::with_state(&path, &state);
+        assert_eq!(second.poll(false).expect("truncated poll"), ["new"]);
+    }
+
+    #[test]
+    fn follow_state_does_not_skip_a_partial_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("asst.log");
+        let state = dir.path().join("logs.json");
+        fs::write(&path, "partial").expect("write");
+
+        let mut first = Tailer::with_state(&path, &state);
+        assert!(first.poll(false).expect("partial poll").is_empty());
+        drop(first);
+
+        append(&path, " line\n");
+        let mut second = Tailer::with_state(&path, &state);
+        assert_eq!(second.poll(false).expect("resumed poll"), ["partial line"]);
     }
 }

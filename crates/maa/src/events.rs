@@ -25,6 +25,12 @@ pub const DEFAULT_EVENT_CAPACITY: usize = 1024;
 const CONNECTION_INFO: i32 = 2;
 /// MaaCore's `AsstMsg::AllTasksCompleted` id.
 const ALL_TASKS_COMPLETED: i32 = 3;
+/// First message id of the task-chain range; denotes a failed chain.
+pub(crate) const TASK_CHAIN_ERROR: i32 = 10000;
+/// `TaskChainStopped`, emitted for an explicit stop.
+pub(crate) const TASK_CHAIN_STOPPED: i32 = 10004;
+/// First message id of the sub-task range; denotes a failed sub-task.
+pub(crate) const SUB_TASK_ERROR: i32 = 20000;
 /// `TaskChainError` ..= `TaskChainStopped`.
 const TASK_CHAIN_IDS: std::ops::RangeInclusive<i32> = 10000..=10004;
 /// `SubTaskError` ..= `SubTaskStopped`.

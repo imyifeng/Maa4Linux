@@ -2,10 +2,14 @@ mod cli;
 mod config;
 mod connect;
 mod events;
+mod launch;
 mod logs;
 mod paths;
 mod run;
 mod runtime;
+mod signals;
+mod state;
+mod stop;
 
 use std::env;
 use std::path::PathBuf;
@@ -21,6 +25,10 @@ fn main() -> ExitCode {
 
     match run(args) {
         Ok(code) => ExitCode::from(code),
+        Err(AppError::Interrupted) => {
+            eprintln!("用户中断");
+            ExitCode::from(130)
+        }
         Err(error) => {
             eprintln!("error: {error}");
             if let Some(next_step) = error.next_step() {
@@ -82,11 +90,9 @@ fn run(args: Vec<String>) -> Result<u8, AppError> {
             print!("{}", install::message(&outcome));
             Ok(0)
         }
-        cli::Command::Connect(args) => {
-            connect::run(args)?;
-            Ok(0)
-        }
+        cli::Command::Connect(args) => connect::run(args),
         cli::Command::Run(args) => run::run(args),
+        cli::Command::Stop => stop::run(),
         cli::Command::Logs(args) => {
             logs::run(args)?;
             Ok(0)
@@ -130,6 +136,9 @@ enum AppError {
     #[error("captured data is not a valid PNG")]
     InvalidScreenshot,
 
+    #[error("用户中断")]
+    Interrupted,
+
     #[error("cannot write events: {0}")]
     Events(#[source] std::io::Error),
 
@@ -152,6 +161,16 @@ enum AppError {
 
     #[error("{0}")]
     Install(#[from] InstallError),
+
+    #[error("cannot read or write run state {}: {source}", path.display())]
+    State {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("{detail}")]
+    Stop { detail: String },
 }
 
 impl AppError {
@@ -160,11 +179,13 @@ impl AppError {
             Self::Cli(_) | Self::Paths(_) | Self::Config { .. } | Self::InvalidTask { .. } => 2,
             Self::Runtime(_) | Self::Init(_) | Self::Log { .. } | Self::LogMissing { .. } => 3,
             Self::Install(error) => error.exit_code(),
+            Self::State { .. } | Self::Stop { .. } => 2,
             Self::Connect(_)
             | Self::Capture(_)
             | Self::InvalidScreenshot
             | Self::Screenshot { .. } => 5,
             Self::TaskFailed { .. } => 6,
+            Self::Interrupted => 130,
             Self::Events(_) => 2,
         }
     }
@@ -190,6 +211,7 @@ impl AppError {
             Self::TaskFailed { .. } => {
                 Some("see the MaaCore log under <data>/user/debug/asst.log, then retry".to_owned())
             }
+            Self::Interrupted => None,
             Self::InvalidScreenshot => {
                 Some("retry; if it persists, check the MaaCore log".to_owned())
             }
@@ -200,6 +222,12 @@ impl AppError {
             }
             Self::Log { .. } => Some("check that the log file is readable".to_owned()),
             Self::Install(error) => Some(error.next_step()),
+            Self::State { .. } => {
+                Some("check that the data directory is writable and retry".to_owned())
+            }
+            Self::Stop { .. } => {
+                Some("check `maa4linux run` in the other terminal and retry".to_owned())
+            }
         }
     }
 }

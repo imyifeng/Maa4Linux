@@ -103,6 +103,7 @@ fn cycle(root: &Path, user_dir: &Path, address: &str) -> (usize, usize, RunOutco
         lib_path: root.join("libMaaCore.so"),
         resource_parent: root.to_path_buf(),
         user_dir: user_dir.to_path_buf(),
+        cpu_ocr: true,
         kill_adb_on_exit: false,
     })));
     wait_ready(&session);

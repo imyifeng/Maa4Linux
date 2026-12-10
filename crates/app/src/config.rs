@@ -15,11 +15,30 @@ pub use maa::TouchMode;
 /// Top-level configuration.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Config {
+    pub core: CoreConfig,
     pub runtime: RuntimeConfig,
     pub connection: ConnectionConfig,
     pub tasks: Vec<TaskConfig>,
     /// Unknown top-level fields, kept for forward compatibility.
     pub extra: Map<String, Value>,
+}
+
+/// `core.*`
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoreConfig {
+    /// `AsstSetStaticOption(CpuOCR)`: run OCR on the CPU instead of trying
+    /// to use the GPU. On by default because GPU OCR needs extra drivers.
+    pub cpu_ocr: bool,
+    pub extra: Map<String, Value>,
+}
+
+impl Default for CoreConfig {
+    fn default() -> Self {
+        Self {
+            cpu_ocr: true,
+            extra: Map::new(),
+        }
+    }
 }
 
 /// `runtime.*`
@@ -137,6 +156,7 @@ impl Config {
         for (key, value) in object {
             match key.as_str() {
                 "version" => validate_version(value)?,
+                "core" => config.core = CoreConfig::parse(value)?,
                 "runtime" => config.runtime = RuntimeConfig::parse(value)?,
                 "connection" => config.connection = ConnectionConfig::parse(value)?,
                 "tasks" => config.tasks = parse_tasks(value)?,
@@ -146,6 +166,27 @@ impl Config {
             }
         }
         Ok(config)
+    }
+}
+
+impl CoreConfig {
+    fn parse(value: &Value) -> Result<Self, ConfigError> {
+        let object = expect_object("core", value)?;
+        let mut core = Self::default();
+
+        for (key, value) in object {
+            match key.as_str() {
+                "cpu_ocr" => {
+                    core.cpu_ocr = value.as_bool().ok_or_else(|| {
+                        ConfigError::invalid("core.cpu_ocr", "true or false", value)
+                    })?
+                }
+                other => {
+                    core.extra.insert(other.to_owned(), value.clone());
+                }
+            }
+        }
+        Ok(core)
     }
 }
 
@@ -392,6 +433,23 @@ mod tests {
             json!({"nested": 1})
         );
         assert_eq!(config.tasks[0].extra["future_task"], json!("keep-me"));
+    }
+
+    #[test]
+    fn cpu_ocr_defaults_to_on_and_can_be_disabled() {
+        assert!(Config::default().core.cpu_ocr);
+
+        let config = Config::parse(r#"{"core":{"cpu_ocr":false}}"#).expect("valid config");
+        assert!(!config.core.cpu_ocr);
+    }
+
+    #[test]
+    fn invalid_cpu_ocr_is_rejected() {
+        let error =
+            Config::parse(r#"{"core":{"cpu_ocr":"yes"}}"#).expect_err("a string is not a boolean");
+        let message = error.to_string();
+        assert!(message.contains("core.cpu_ocr"), "{message}");
+        assert!(message.contains("true or false"), "{message}");
     }
 
     #[test]

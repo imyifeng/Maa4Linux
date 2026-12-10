@@ -265,6 +265,34 @@ impl Installer<'_> {
             .filter(|version| !version.is_empty())
     }
 
+    /// Version written into `.installed.json`. Official packages ship no
+    /// checksum, so loading the core and reading `AsstGetVersion` is the
+    /// evidence that the artifact actually works.
+    fn verified_version(&self, root: &Path, archive: bool) -> Result<String, InstallError> {
+        let lib = core_lib_in(root).ok_or_else(|| InstallError::CoreProbe {
+            path: root.to_path_buf(),
+            reason: format!("missing {}", maa::CORE_LIB_NAME),
+            archive,
+        })?;
+        let version = self
+            .loader
+            .load_version(&lib)
+            .map_err(|reason| InstallError::CoreProbe {
+                path: root.to_path_buf(),
+                reason,
+                archive,
+            })?;
+        let version = version.trim();
+        if version.is_empty() {
+            return Err(InstallError::CoreProbe {
+                path: root.to_path_buf(),
+                reason: "AsstGetVersion returned an empty string".to_owned(),
+                archive,
+            });
+        }
+        Ok(version.to_owned())
+    }
+
     /// Version shown when a runtime is skipped. Metadata is cheap; when it is
     /// missing or says "unknown" (old installs), ask the core itself.
     fn effective_version(&self, root: &Path) -> Option<String> {
@@ -296,19 +324,14 @@ impl Installer<'_> {
         };
 
         let prepared = self.prepare_runtime(layout, &final_path, &info)?;
-        write_metadata(prepared.path(), &release.version, &release.url)?;
-        let prepared = prepared.keep();
-        if let Err(error) = commit_runtime(&layout.runtime_root, &prepared) {
-            remove_path(&prepared);
-            return Err(error);
-        }
-
-        Ok(Outcome::Installed {
-            version: release.version,
-            source: release.url,
-            root: layout.runtime_root.clone(),
-            method: Method::Download,
-        })
+        let version = self.verified_version(prepared.path(), true)?;
+        self.commit_install(
+            layout,
+            prepared.keep(),
+            version,
+            release.url,
+            Method::Download,
+        )
     }
 
     fn install_from_archive(
@@ -322,23 +345,17 @@ impl Installer<'_> {
             source,
         })?;
         let info = verify_archive(&source)?;
-        let version = version_from_filename(&source).unwrap_or_else(|| "unknown".to_owned());
         let origin = file_source(&source);
 
         let prepared = self.prepare_runtime(layout, &source, &info)?;
-        write_metadata(prepared.path(), &version, &origin)?;
-        let prepared = prepared.keep();
-        if let Err(error) = commit_runtime(&layout.runtime_root, &prepared) {
-            remove_path(&prepared);
-            return Err(error);
-        }
-
-        Ok(Outcome::Installed {
+        let version = self.verified_version(prepared.path(), true)?;
+        self.commit_install(
+            layout,
+            prepared.keep(),
             version,
-            source: origin,
-            root: layout.runtime_root.clone(),
-            method: Method::LocalArchive,
-        })
+            origin,
+            Method::LocalArchive,
+        )
     }
 
     /// Take over an unpacked MAA directory with a symlink; nothing is copied.
@@ -366,10 +383,7 @@ impl Installer<'_> {
             });
         }
 
-        let version = self
-            .probe_version(&source)
-            .or_else(|| installed_version(&source))
-            .unwrap_or_else(|| "unknown".to_owned());
+        let version = self.verified_version(&source, false)?;
         let origin = file_source(&source);
 
         let root = &layout.runtime_root;
@@ -384,9 +398,6 @@ impl Installer<'_> {
             });
         }
 
-        // Writing metadata before the symlink swap keeps a failed swap from
-        // leaving a runtime directory with stale metadata.
-        write_metadata(&source, &version, &origin)?;
         let parent = ensure_parent(root)?;
         let link = unique_path(&parent, ".maa4linux-link");
         std::os::unix::fs::symlink(&source, &link).map_err(|source_error| InstallError::Io {
@@ -395,16 +406,35 @@ impl Installer<'_> {
             source: source_error,
         })?;
 
-        if let Err(error) = commit_runtime(root, &link) {
-            let _ = fs::remove_file(&link);
+        self.commit_install(layout, link, version, origin, Method::LinkedDirectory)
+    }
+
+    /// Write the evidence metadata and swap `prepared` into the runtime root.
+    ///
+    /// Used by the download, local-archive and linked-directory paths so the
+    /// metadata/commit/rollback sequence exists once. `prepared` must already
+    /// be kept (or be a symlink); it is removed if the commit fails.
+    fn commit_install(
+        &self,
+        layout: &RuntimeLayout,
+        prepared: PathBuf,
+        version: String,
+        source: String,
+        method: Method,
+    ) -> Result<Outcome, InstallError> {
+        // Writing metadata before the swap keeps a failed swap from leaving a
+        // runtime directory with stale metadata.
+        write_metadata(&prepared, &version, &source)?;
+        if let Err(error) = commit_runtime(&layout.runtime_root, &prepared) {
+            remove_path(&prepared);
             return Err(error);
         }
 
         Ok(Outcome::Installed {
             version,
-            source: origin,
-            root: root.clone(),
-            method: Method::LinkedDirectory,
+            source,
+            root: layout.runtime_root.clone(),
+            method,
         })
     }
 
@@ -697,23 +727,37 @@ pub struct ArchiveInfo {
 }
 
 /// Walk the gzip stream and the tar structure without trusting either.
-fn verify_archive(path: &Path) -> Result<ArchiveInfo, InstallError> {
+///
+/// Both verification and extraction go through this one traversal: it rejects
+/// escaping paths and unsupported entry types before any byte is written, and
+/// drains each entry so gzip verifies its CRC (surfacing truncated archives).
+fn walk_archive<F>(
+    path: &Path,
+    preserve_permissions: bool,
+    mut visit: F,
+) -> Result<(), InstallError>
+where
+    F: FnMut(
+        &mut tar::Entry<'_, GzDecoder<File>>,
+        &Path,
+        tar::EntryType,
+    ) -> Result<(), InstallError>,
+{
     let file = File::open(path).map_err(|source| InstallError::Io {
         action: "读取运行时包",
         path: path.to_path_buf(),
         source,
     })?;
     let mut archive = Archive::new(GzDecoder::new(file));
+    archive.set_preserve_permissions(preserve_permissions);
     let entries = archive.entries().map_err(|error| corrupt(path, error))?;
-
-    let mut uncompressed_bytes = 0u64;
-    let mut has_library = false;
-    let mut has_tasks = false;
 
     for entry in entries {
         let mut entry = entry.map_err(|error| corrupt(path, error))?;
-        let entry_path = entry.path().map_err(|error| corrupt(path, error))?;
-        let kind = entry.header().entry_type();
+        let entry_path = entry
+            .path()
+            .map_err(|error| corrupt(path, error))?
+            .to_path_buf();
         let normalized = normalize_entry(&entry_path).ok_or_else(|| InstallError::UnsafeEntry {
             path: path.to_path_buf(),
             entry: entry_path.display().to_string(),
@@ -726,6 +770,27 @@ fn verify_archive(path: &Path) -> Result<ArchiveInfo, InstallError> {
             continue;
         }
 
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_dir() || kind.is_symlink() || kind.is_hard_link()) {
+            return Err(InstallError::UnsafeEntry {
+                path: path.to_path_buf(),
+                entry: entry_path.display().to_string(),
+            });
+        }
+
+        visit(&mut entry, &normalized, kind)?;
+        io::copy(&mut entry, &mut io::sink()).map_err(|error| corrupt(path, error))?;
+    }
+
+    Ok(())
+}
+
+fn verify_archive(path: &Path) -> Result<ArchiveInfo, InstallError> {
+    let mut uncompressed_bytes = 0u64;
+    let mut has_library = false;
+    let mut has_tasks = false;
+
+    walk_archive(path, false, |entry, normalized, kind| {
         if kind.is_file() {
             uncompressed_bytes = uncompressed_bytes
                 .checked_add(entry.size())
@@ -740,11 +805,8 @@ fn verify_archive(path: &Path) -> Result<ArchiveInfo, InstallError> {
         if normalized == Path::new("resource/tasks") || normalized.starts_with("resource/tasks") {
             has_tasks = true;
         }
-
-        // Draining every entry makes gzip verify its CRC and surfaces
-        // truncated archives here, before anything is extracted.
-        io::copy(&mut entry, &mut io::sink()).map_err(|error| corrupt(path, error))?;
-    }
+        Ok(())
+    })?;
 
     if !has_library {
         return Err(InstallError::MissingContents {
@@ -772,53 +834,22 @@ fn extract_archive(archive: &Path, parent: &Path) -> Result<tempfile::TempDir, I
             source,
         })?;
 
-    let file = File::open(archive).map_err(|source| InstallError::Io {
-        action: "读取运行时包",
-        path: archive.to_path_buf(),
-        source,
-    })?;
-    let mut tar = Archive::new(GzDecoder::new(file));
-    tar.set_preserve_permissions(true);
-
-    let entries = tar.entries().map_err(|error| corrupt(archive, error))?;
-    for entry in entries {
-        let mut entry = entry.map_err(|error| corrupt(archive, error))?;
-        let entry_path = entry
-            .path()
-            .map_err(|error| corrupt(archive, error))?
-            .to_path_buf();
-        let normalized = normalize_entry(&entry_path).ok_or_else(|| InstallError::UnsafeEntry {
-            path: archive.to_path_buf(),
-            entry: entry_path.display().to_string(),
-        })?;
-
-        // The `./` archive-root entry has nothing to extract.
-        if normalized.as_os_str().is_empty() {
-            continue;
-        }
-
-        let kind = entry.header().entry_type();
-        if !(kind.is_file() || kind.is_dir() || kind.is_symlink() || kind.is_hard_link()) {
-            return Err(InstallError::UnsafeEntry {
-                path: archive.to_path_buf(),
-                entry: entry_path.display().to_string(),
-            });
-        }
-
+    walk_archive(archive, true, |entry, normalized, _| {
         let unpacked = entry
             .unpack_in(temporary.path())
             .map_err(|source| InstallError::Io {
                 action: "解压运行时",
-                path: temporary.path().join(&normalized),
+                path: temporary.path().join(normalized),
                 source,
             })?;
         if !unpacked {
             return Err(InstallError::UnsafeEntry {
                 path: archive.to_path_buf(),
-                entry: entry_path.display().to_string(),
+                entry: normalized.display().to_string(),
             });
         }
-    }
+        Ok(())
+    })?;
 
     Ok(temporary)
 }
@@ -1004,6 +1035,7 @@ fn file_source(path: &Path) -> String {
 }
 
 /// `MAA-v6.23.3-linux-x86_64.tar.gz` -> `v6.23.3`.
+#[cfg(test)]
 pub fn version_from_filename(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let version = name.strip_prefix("MAA-")?.strip_suffix(ASSET_SUFFIX)?;
@@ -1025,7 +1057,7 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
-fn utc_now() -> String {
+pub(crate) fn utc_now() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
@@ -1173,6 +1205,16 @@ pub enum InstallError {
         missing: &'static str,
     },
 
+    #[error("MaaCore 在 {} 无法加载或读取版本：{reason}", .path.display())]
+    CoreProbe {
+        path: PathBuf,
+        reason: String,
+        /// The core came from an archive (download or `--from *.tar.gz`), so a
+        /// failure means the package is unusable (exit 4). A directory is a
+        /// local runtime problem (exit 3).
+        archive: bool,
+    },
+
     #[error("找不到 {}；请传入一个目录或 .tar.gz 文件", .path.display())]
     FromMissing { path: PathBuf },
 
@@ -1189,18 +1231,21 @@ pub enum InstallError {
 }
 
 impl InstallError {
-    /// `3` for an unusable runtime, `4` for failures acquiring it.
+    /// `3` for an unusable local runtime, `4` for a download or archive that
+    /// could not be turned into one.
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::HttpStatus { .. }
             | Self::Network { .. }
             | Self::Interrupted { .. }
             | Self::InsufficientSpace { .. }
-            | Self::Protocol { .. } => 4,
-            Self::CorruptArchive { .. }
+            | Self::Protocol { .. }
+            | Self::CorruptArchive { .. }
             | Self::MissingContents { .. }
-            | Self::UnsafeEntry { .. }
-            | Self::NotARuntime { .. }
+            | Self::UnsafeEntry { .. } => 4,
+            Self::CoreProbe { archive: true, .. } => 4,
+            Self::NotARuntime { .. }
+            | Self::CoreProbe { archive: false, .. }
             | Self::FromMissing { .. }
             | Self::InvalidRoot { .. }
             | Self::Io { .. } => 3,
@@ -1243,6 +1288,12 @@ impl InstallError {
             Self::NotARuntime { .. } | Self::FromMissing { .. } => {
                 "传入包含 `libMaaCore.so` 与 `resource/tasks` 的 MAA 目录，或一个官方 `.tar.gz`"
                     .to_owned()
+            }
+            Self::CoreProbe { archive: true, .. } => {
+                "删除下载的包后重试；若仍失败，上游发布包可能有问题".to_owned()
+            }
+            Self::CoreProbe { archive: false, .. } => {
+                "确认该目录能在本机加载 MaaCore（缺共享库时先补齐依赖）".to_owned()
             }
             Self::Protocol { .. } => {
                 "检查网络/代理后重试；也可用 `--from` 指向本地已有的 MAA 运行时".to_owned()
@@ -1459,7 +1510,7 @@ mod tests {
 
         let error = verify_archive(&package).expect_err("must reject");
         assert!(matches!(error, InstallError::CorruptArchive { .. }));
-        assert_eq!(error.exit_code(), 3);
+        assert_eq!(error.exit_code(), 4);
         assert!(error.next_step().contains("删除"));
     }
 
@@ -1621,10 +1672,11 @@ mod tests {
         fs::write(source.join(".installed.json"), r#"{"version":"v9.9.9"}"#).expect("metadata");
 
         let fetcher = ScriptedFetcher::new(Vec::new());
+        let loader = FixedLoader(Some("v9.9.9"));
         let installer = Installer {
             fetcher: &fetcher,
             disk: &FixedDisk(u64::MAX),
-            loader: &NoLoader,
+            loader: &loader,
         };
         let options = Options {
             force: true,
@@ -1687,6 +1739,81 @@ mod tests {
         )
         .expect("json");
         assert_eq!(metadata["version"], "v6.23.3");
+    }
+
+    #[test]
+    fn a_local_archive_is_probed_and_records_the_core_version() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let layout = layout_at(directory.path());
+        let package = directory.path().join("MAA-v1.2.3-linux-x86_64.tar.gz");
+        write_package(
+            &package,
+            &[
+                ("libMaaCore.so", b"core"),
+                ("resource/tasks/tasks.json", b"{}"),
+            ],
+        );
+
+        let fetcher = ScriptedFetcher::new(Vec::new());
+        let loader = FixedLoader(Some("v6.23.3"));
+        let installer = Installer {
+            fetcher: &fetcher,
+            disk: &FixedDisk(u64::MAX),
+            loader: &loader,
+        };
+        let options = Options {
+            force: false,
+            from: Some(package),
+        };
+        let outcome = installer
+            .install(&layout, &options, "http://fixture.invalid/latest")
+            .expect("install");
+
+        let version = match &outcome {
+            Outcome::Installed { version, .. } => version,
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        assert_eq!(version, "v6.23.3");
+        let metadata: Value = serde_json::from_str(
+            &fs::read_to_string(layout.runtime_root.join(".installed.json")).expect("metadata"),
+        )
+        .expect("json");
+        assert_eq!(metadata["version"], "v6.23.3");
+    }
+
+    #[test]
+    fn a_core_that_cannot_be_probed_is_not_installed() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let layout = layout_at(directory.path());
+        let package = directory.path().join("MAA-v1.2.3-linux-x86_64.tar.gz");
+        write_package(
+            &package,
+            &[
+                ("libMaaCore.so", b"core"),
+                ("resource/tasks/tasks.json", b"{}"),
+            ],
+        );
+
+        let fetcher = ScriptedFetcher::new(Vec::new());
+        let installer = Installer {
+            fetcher: &fetcher,
+            disk: &FixedDisk(u64::MAX),
+            loader: &NoLoader,
+        };
+        let options = Options {
+            force: false,
+            from: Some(package),
+        };
+        let error = installer
+            .install(&layout, &options, "http://fixture.invalid/latest")
+            .expect_err("the package cannot be verified");
+
+        assert!(matches!(
+            error,
+            InstallError::CoreProbe { archive: true, .. }
+        ));
+        assert_eq!(error.exit_code(), 4);
+        assert!(!layout.runtime_root.exists());
     }
 
     #[test]
