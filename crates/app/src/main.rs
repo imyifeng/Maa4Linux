@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 use config::{Config, ConfigLoadError};
 use paths::{Env, PathError, RuntimeLayout};
+use runtime::install::{self, InstallError};
 use runtime::{RealCoreLoader, RuntimeError};
 
 fn main() -> ExitCode {
@@ -48,6 +49,34 @@ fn run(args: Vec<String>) -> Result<(), AppError> {
             } else {
                 print!("{}", runtime::human(&report));
             }
+            Ok(())
+        }
+        cli::Command::RuntimeInstall { force, from } => {
+            let env = Env::from_process();
+            let config_path = env.config_path()?;
+            let config = Config::load(&config_path).map_err(|source| AppError::Config {
+                path: config_path.clone(),
+                source,
+            })?;
+            let layout = RuntimeLayout::resolve(&config, &env)?;
+            let options = install::Options {
+                force,
+                from: from.map(PathBuf::from),
+            };
+            let release_api = env
+                .release_api
+                .as_deref()
+                .unwrap_or(install::DEFAULT_RELEASE_API);
+
+            let fetcher = install::HttpFetcher::new();
+            let loader = RealCoreLoader;
+            let installer = install::Installer {
+                fetcher: &fetcher,
+                disk: &install::SystemDisk,
+                loader: &loader,
+            };
+            let outcome = installer.install(&layout, &options, release_api)?;
+            print!("{}", install::message(&outcome));
             Ok(())
         }
         cli::Command::Connect(args) => connect::run(args),
@@ -90,6 +119,9 @@ enum AppError {
         #[source]
         source: std::io::Error,
     },
+
+    #[error("{0}")]
+    Install(#[from] InstallError),
 }
 
 impl AppError {
@@ -97,6 +129,7 @@ impl AppError {
         match self {
             Self::Cli(_) | Self::Paths(_) | Self::Config { .. } => 2,
             Self::Runtime(_) | Self::Init(_) => 3,
+            Self::Install(error) => error.exit_code(),
             Self::Connect(_)
             | Self::Capture(_)
             | Self::InvalidScreenshot
@@ -123,6 +156,7 @@ impl AppError {
                 Some("retry; if it persists, check the MaaCore log".to_owned())
             }
             Self::Screenshot { .. } => Some("choose a writable path and retry".to_owned()),
+            Self::Install(error) => Some(error.next_step()),
         }
     }
 }

@@ -1,84 +1,12 @@
 //! End-to-end tests for the `maa4linux` binary.
 
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::Path;
 
+use common::{TestEnv, run, stderr};
 use serde_json::Value;
-use tempfile::TempDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_maa4linux");
-
-struct TestEnv {
-    _directory: TempDir,
-    config_home: PathBuf,
-    data_home: PathBuf,
-    home: PathBuf,
-}
-
-impl TestEnv {
-    fn new() -> Self {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let base = directory.path();
-
-        Self {
-            config_home: base.join("config"),
-            data_home: base.join("data"),
-            home: base.join("home"),
-            _directory: directory,
-        }
-    }
-
-    fn command(&self) -> Command {
-        let mut command = Command::new(BIN);
-        command
-            .env("XDG_CONFIG_HOME", &self.config_home)
-            .env("XDG_DATA_HOME", &self.data_home)
-            .env("HOME", &self.home)
-            .env_remove("MAA4LINUX_DATA_DIR")
-            .env_remove("MAA4LINUX_RUNTIME_ROOT");
-        command
-    }
-
-    fn config_path(&self) -> PathBuf {
-        self.config_home.join("maa4linux").join("config.json")
-    }
-
-    fn write_config(&self, json: &str) {
-        let path = self.config_path();
-        fs::create_dir_all(path.parent().expect("config parent")).expect("config dir");
-        fs::write(path, json).expect("write config");
-    }
-
-    fn data_root(&self) -> PathBuf {
-        self.data_home.join("maa4linux")
-    }
-
-    fn runtime_root(&self) -> PathBuf {
-        self.data_root().join("runtime")
-    }
-
-    fn create_runtime_directory(&self) -> PathBuf {
-        let root = self.runtime_root();
-        fs::create_dir_all(&root).expect("runtime dir");
-        root
-    }
-
-    fn create_broken_runtime_with_library(&self) -> PathBuf {
-        let root = self.create_runtime_directory();
-        fs::create_dir_all(root.join("lib")).expect("lib dir");
-        fs::write(root.join("lib").join("libMaaCore.so"), b"not a real ELF").expect("fake lib");
-        root
-    }
-}
-
-fn run(command: &mut Command) -> Output {
-    command.output().expect("spawn maa4linux")
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
 
 #[test]
 fn missing_runtime_exits_3_and_suggests_install() {
@@ -121,7 +49,7 @@ fn missing_resource_tasks_exits_3() {
 #[test]
 fn data_dir_pointing_at_a_package_is_used_directly() {
     let env = TestEnv::new();
-    let package = env._directory.path().join("existing-maa");
+    let package = env.root().join("existing-maa");
     fs::create_dir_all(&package).expect("package");
     fs::write(package.join("libMaaCore.so"), b"not a real ELF").expect("fake lib");
 
