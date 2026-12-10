@@ -991,7 +991,7 @@ fn observe_run(run: &mut PendingRun, event: &CoreEvent, outcome: &mut Option<Run
     }
 
     match event.kind {
-        EventKind::SubTask if event.msg_id == 20000 => {
+        EventKind::SubTask if event.msg_id == crate::events::SUB_TASK_ERROR => {
             // SubTaskError: the most useful text is the failed node and the
             // optional why (MaaCore only sends why for some nodes). Prefer
             // `details.task` (the resource task, e.g. `StartUpBegin`) over
@@ -1001,7 +1001,7 @@ fn observe_run(run: &mut PendingRun, event: &CoreEvent, outcome: &mut Option<Run
                 run.last_subtask_error = Some((subtask, event.why.clone()));
             }
         }
-        EventKind::TaskChain if event.msg_id == 10000 => {
+        EventKind::TaskChain if event.msg_id == crate::events::TASK_CHAIN_ERROR => {
             run.failures.push(failure_reason(
                 event,
                 run.last_subtask_error.as_ref(),
@@ -1009,7 +1009,7 @@ fn observe_run(run: &mut PendingRun, event: &CoreEvent, outcome: &mut Option<Run
             ));
             run.last_subtask_error = None;
         }
-        EventKind::TaskChain if event.msg_id == 10004 => {
+        EventKind::TaskChain if event.msg_id == crate::events::TASK_CHAIN_STOPPED => {
             // TaskChainStopped: a user stop, or the core tearing the queue
             // down after an exception (no AllTasksCompleted follows then).
             *outcome = Some(if run.stopping || run.failures.is_empty() {
