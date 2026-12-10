@@ -325,19 +325,13 @@ impl Installer<'_> {
 
         let prepared = self.prepare_runtime(layout, &final_path, &info)?;
         let version = self.verified_version(prepared.path(), true)?;
-        write_metadata(prepared.path(), &version, &release.url)?;
-        let prepared = prepared.keep();
-        if let Err(error) = commit_runtime(&layout.runtime_root, &prepared) {
-            remove_path(&prepared);
-            return Err(error);
-        }
-
-        Ok(Outcome::Installed {
+        self.commit_install(
+            layout,
+            prepared.keep(),
             version,
-            source: release.url,
-            root: layout.runtime_root.clone(),
-            method: Method::Download,
-        })
+            release.url,
+            Method::Download,
+        )
     }
 
     fn install_from_archive(
@@ -355,19 +349,13 @@ impl Installer<'_> {
 
         let prepared = self.prepare_runtime(layout, &source, &info)?;
         let version = self.verified_version(prepared.path(), true)?;
-        write_metadata(prepared.path(), &version, &origin)?;
-        let prepared = prepared.keep();
-        if let Err(error) = commit_runtime(&layout.runtime_root, &prepared) {
-            remove_path(&prepared);
-            return Err(error);
-        }
-
-        Ok(Outcome::Installed {
+        self.commit_install(
+            layout,
+            prepared.keep(),
             version,
-            source: origin,
-            root: layout.runtime_root.clone(),
-            method: Method::LocalArchive,
-        })
+            origin,
+            Method::LocalArchive,
+        )
     }
 
     /// Take over an unpacked MAA directory with a symlink; nothing is copied.
@@ -410,9 +398,6 @@ impl Installer<'_> {
             });
         }
 
-        // Writing metadata before the symlink swap keeps a failed swap from
-        // leaving a runtime directory with stale metadata.
-        write_metadata(&source, &version, &origin)?;
         let parent = ensure_parent(root)?;
         let link = unique_path(&parent, ".maa4linux-link");
         std::os::unix::fs::symlink(&source, &link).map_err(|source_error| InstallError::Io {
@@ -421,16 +406,35 @@ impl Installer<'_> {
             source: source_error,
         })?;
 
-        if let Err(error) = commit_runtime(root, &link) {
-            let _ = fs::remove_file(&link);
+        self.commit_install(layout, link, version, origin, Method::LinkedDirectory)
+    }
+
+    /// Write the evidence metadata and swap `prepared` into the runtime root.
+    ///
+    /// Used by the download, local-archive and linked-directory paths so the
+    /// metadata/commit/rollback sequence exists once. `prepared` must already
+    /// be kept (or be a symlink); it is removed if the commit fails.
+    fn commit_install(
+        &self,
+        layout: &RuntimeLayout,
+        prepared: PathBuf,
+        version: String,
+        source: String,
+        method: Method,
+    ) -> Result<Outcome, InstallError> {
+        // Writing metadata before the swap keeps a failed swap from leaving a
+        // runtime directory with stale metadata.
+        write_metadata(&prepared, &version, &source)?;
+        if let Err(error) = commit_runtime(&layout.runtime_root, &prepared) {
+            remove_path(&prepared);
             return Err(error);
         }
 
         Ok(Outcome::Installed {
             version,
-            source: origin,
-            root: root.clone(),
-            method: Method::LinkedDirectory,
+            source,
+            root: layout.runtime_root.clone(),
+            method,
         })
     }
 
