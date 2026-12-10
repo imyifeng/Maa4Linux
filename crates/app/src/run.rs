@@ -10,7 +10,9 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
-use maa::{ConnectFailure, ConnectRequest, RunOutcome, Session, SessionEvent, TaskError};
+use maa::{
+    ConnectFailure, ConnectRequest, ConnectState, RunOutcome, Session, SessionEvent, TaskError,
+};
 use serde_json::json;
 
 use crate::AppError;
@@ -138,7 +140,7 @@ fn follow(session: &mut Session, printer: &Printer, json: bool) -> Result<u8, Ap
             stop_deadline = Some(Instant::now() + STOP_TIMEOUT);
         } else if interrupted && signals > 1 {
             status(json, "再次收到 Ctrl-C，强制退出");
-            session.shutdown();
+            session.abort();
             return Ok(130);
         }
 
@@ -152,13 +154,21 @@ fn follow(session: &mut Session, printer: &Printer, json: bool) -> Result<u8, Ap
                     STOP_TIMEOUT.as_secs()
                 ),
             );
-            session.shutdown();
+            session.abort();
             return Ok(130);
         }
 
         match session.events().recv_timeout(TICK) {
             Ok(SessionEvent::Core(event)) => {
                 printer.print(&event).map_err(AppError::Events)?;
+            }
+            Ok(SessionEvent::State(ConnectState::Failed { reason }))
+                if matches!(reason, ConnectFailure::DeviceLost { .. }) =>
+            {
+                // The actor already sent `AsstStop`; this is a connection
+                // failure (exit 5), not a task-chain failure.
+                session.shutdown();
+                return Err(AppError::Connect(reason));
             }
             Ok(SessionEvent::Run(outcome)) => {
                 let code = report(&outcome, interrupted, json);
@@ -243,6 +253,24 @@ fn report(outcome: &RunOutcome, interrupted: bool, json: bool) -> u8 {
 
             if interrupted { 130 } else { 6 }
         }
+        RunOutcome::Disconnected { task_ids } => {
+            if json {
+                println!(
+                    "{}",
+                    json!({
+                        "kind": "RunResult",
+                        "result": "Disconnected",
+                        "task_ids": task_ids,
+                    })
+                );
+            } else {
+                println!("设备掉线: 任务已停止（task ids: {}）", ids(task_ids));
+            }
+
+            // A lost device is a connection failure, even if the user had
+            // already asked for a stop when it happened.
+            5
+        }
     }
 }
 
@@ -309,6 +337,14 @@ mod tests {
         assert_eq!(report(&failed(), true, true), 130);
         assert_eq!(report(&stopped(), true, true), 130);
         assert_eq!(report(&stopped(), false, true), 6);
+    }
+
+    #[test]
+    fn a_device_drop_is_a_connect_failure() {
+        assert_eq!(
+            report(&RunOutcome::Disconnected { task_ids: vec![1] }, false, true),
+            5
+        );
     }
 
     #[test]

@@ -87,7 +87,6 @@ pub fn run(args: ConnectArgs) -> Result<(), AppError> {
 
 /// Open the core actor for the resolved runtime layout.
 pub(crate) fn spawn_session(config: &Config, layout: &RuntimeLayout) -> Result<Session, AppError> {
-    let _ = config;
     let lib_path = layout
         .core_lib()
         .ok_or_else(|| RuntimeError::MissingLibrary {
@@ -108,6 +107,7 @@ pub(crate) fn spawn_session(config: &Config, layout: &RuntimeLayout) -> Result<S
         lib_path,
         resource_parent,
         user_dir: layout.user_dir(),
+        kill_adb_on_exit: config.connection.kill_adb_on_exit,
     }))))
 }
 

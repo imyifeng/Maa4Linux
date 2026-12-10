@@ -40,6 +40,10 @@ pub struct ConnectionConfig {
     pub touch_mode: TouchMode,
     /// How long `maa4linux connect` waits before giving up.
     pub timeout: Duration,
+    /// Ask MaaCore to stop the adb server when the assistant is destroyed
+    /// (`KillAdbOnExit`). Off by default: the adb server is shared by every
+    /// client on the machine, so killing it surprises other tools.
+    pub kill_adb_on_exit: bool,
     pub extra: Map<String, Value>,
 }
 
@@ -51,6 +55,7 @@ impl Default for ConnectionConfig {
             config_name: "General".to_owned(),
             touch_mode: TouchMode::default(),
             timeout: Duration::from_secs(30),
+            kill_adb_on_exit: false,
             extra: Map::new(),
         }
     }
@@ -211,6 +216,11 @@ impl ConnectionConfig {
                     }
                     connection.timeout = Duration::from_secs(seconds);
                 }
+                "kill_adb_on_exit" => {
+                    connection.kill_adb_on_exit = value.as_bool().ok_or_else(|| {
+                        ConfigError::invalid("connection.kill_adb_on_exit", "true or false", value)
+                    })?
+                }
                 other => {
                     connection.extra.insert(other.to_owned(), value.clone());
                 }
@@ -319,6 +329,7 @@ mod tests {
         assert_eq!(config.connection.config_name, "General");
         assert_eq!(config.connection.touch_mode, TouchMode::Maatouch);
         assert_eq!(config.connection.timeout, Duration::from_secs(30));
+        assert!(!config.connection.kill_adb_on_exit);
         assert!(config.tasks.is_empty());
     }
 
@@ -340,7 +351,8 @@ mod tests {
                     "address": "emulator-5554",
                     "config": "General",
                     "touch_mode": "minitouch",
-                    "timeout_seconds": 12
+                    "timeout_seconds": 12,
+                    "kill_adb_on_exit": true
                 },
                 "tasks": [
                     {"type": "StartUp", "params": {"client_type": "Official"}},
@@ -355,6 +367,7 @@ mod tests {
         assert_eq!(config.connection.address, "emulator-5554");
         assert_eq!(config.connection.touch_mode, TouchMode::Minitouch);
         assert_eq!(config.connection.timeout, Duration::from_secs(12));
+        assert!(config.connection.kill_adb_on_exit);
         assert_eq!(config.tasks.len(), 2);
         assert_eq!(config.tasks[1].task_type, "Fight");
         assert_eq!(config.tasks[1].params["stage"], "1-7");
@@ -415,6 +428,15 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn invalid_kill_adb_on_exit_is_rejected() {
+        let error = Config::parse(r#"{"connection":{"kill_adb_on_exit":"yes"}}"#)
+            .expect_err("a string is not a boolean");
+        let message = error.to_string();
+        assert!(message.contains("connection.kill_adb_on_exit"), "{message}");
+        assert!(message.contains("true or false"), "{message}");
     }
 
     #[test]

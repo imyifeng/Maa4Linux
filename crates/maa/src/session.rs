@@ -31,7 +31,8 @@ use crossbeam_channel::{self as channel, Receiver, RecvTimeoutError, Sender, unb
 /// Default connection timeout when a caller does not set one.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How often `AsstConnected()` is polled while connecting.
+/// How often `AsstConnected()` is polled while connecting and while a task
+/// chain is running (the runtime device-loss check).
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// How often the actor drains callback messages when nothing else is due.
@@ -44,13 +45,6 @@ const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Bound on the `adb devices` preflight so a wedged adb cannot hang the actor.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Upper bound on waiting for `AsstDestroy` during shutdown.
-///
-/// `AsstDestroy` joins MaaCore's worker threads; a connection attempt that is
-/// stuck inside an adb call can keep it busy for tens of seconds. The actor
-/// thread is detached once this budget is spent so the process can exit.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One connection attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +124,9 @@ pub enum ConnectFailure {
     #[error("connection failed: {detail}")]
     CoreFailed { detail: String },
 
+    #[error("设备掉线: {address} 连接已中断")]
+    DeviceLost { address: String },
+
     #[error("a connection attempt is already in progress")]
     AlreadyConnecting,
 }
@@ -163,6 +160,9 @@ impl ConnectFailure {
             }
             Self::CoreRejected { .. } | Self::CoreFailed { .. } => {
                 "see the MaaCore log under <data>/user/debug/asst.log"
+            }
+            Self::DeviceLost { .. } => {
+                "check that the emulator or device is still connected, then rerun the command"
             }
             Self::AlreadyConnecting => "wait for the current attempt to finish",
         }
@@ -228,6 +228,10 @@ pub enum RunOutcome {
     },
     /// `AsstStop` stopped the chain (normally after Ctrl-C).
     Stopped { task_ids: Vec<i32> },
+    /// `AsstConnected` reported the device gone while the chain was running.
+    /// The actor has already called `AsstStop`; the caller should exit with a
+    /// connection failure instead of a task failure.
+    Disconnected { task_ids: Vec<i32> },
 }
 
 /// Events produced by the actor, in order.
@@ -311,6 +315,9 @@ pub struct CoreConfig {
     pub resource_parent: PathBuf,
     /// Directory passed to `AsstSetUserDir`.
     pub user_dir: PathBuf,
+    /// `AsstInstanceOptionKey::KillAdbOnExit`: let MaaCore stop the adb server
+    /// when the assistant is destroyed.
+    pub kill_adb_on_exit: bool,
 }
 
 /// Production factory: dlopen MaaCore and create one assistant.
@@ -423,25 +430,43 @@ impl Session {
         Ok(result)
     }
 
-    /// Stop the actor and wait up to [`SHUTDOWN_TIMEOUT`] for `AsstDestroy`.
+    /// Stop the actor and wait for `AsstDestroy` to finish.
     ///
-    /// If the core does not stop in time (for example while an adb call is
-    /// still blocking inside `AsstAsyncConnect`), the thread is detached so
-    /// callers are not held hostage by core teardown.
+    /// This is the only orderly teardown path: the actor thread owns the
+    /// MaaCore assistant, so joining it guarantees `AsstDestroy` has joined
+    /// the core's callback thread, released the callback object and then
+    /// released the library guard. The mapping itself stays loaded for the
+    /// process lifetime (see [`Core`]).
+    ///
+    /// The event receiver is closed first so an actor blocked in
+    /// `events.send()` on a slow caller cannot deadlock the join.
     pub fn shutdown(&mut self) {
         let _ = self.commands.send(ActorCommand::Shutdown);
-        let Some(join) = self.join.take() else {
-            return;
-        };
-
-        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-        while !join.is_finished() {
-            if Instant::now() >= deadline {
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
+        self.close_events();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
         }
-        let _ = join.join();
+    }
+
+    /// Stop the actor without waiting for core teardown.
+    ///
+    /// The detached thread keeps the [`Core`] guard alive until it finishes,
+    /// and [`Core::load`] refuses to replace a still-loaded library, so this
+    /// cannot unload code the actor is executing. Use it only when the process
+    /// is about to exit (a forced Ctrl-C or a stuck stop).
+    pub fn abort(&mut self) {
+        let _ = self.commands.send(ActorCommand::Shutdown);
+        self.close_events();
+        // Dropping the JoinHandle detaches the actor.
+        self.join.take();
+    }
+
+    fn close_events(&mut self) {
+        let (sender, receiver) = channel::bounded(1);
+        drop(sender);
+        // Dropping the previous receiver makes a blocked `send` in the actor
+        // return immediately instead of waiting for a caller that is gone.
+        self.events = receiver;
     }
 }
 
@@ -451,10 +476,84 @@ impl Drop for Session {
     }
 }
 
+/// Capture the live adb children that run a MaaTouch/minitouch backend.
+///
+/// The touch backends run `adb shell ...` in an interactive shell. MaaCore
+/// kills that child on release but never calls `waitpid`, so a long-lived
+/// process accumulates one `<defunct>` `adb` per connection. Only children
+/// whose command line mentions a touch backend are touched, so a concurrent
+/// `Command` waiting for its own adb child is not disturbed.
+fn touch_adb_pids() -> Vec<i32> {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return Vec::new();
+    };
+
+    let mut pids = Vec::new();
+    for task in tasks.flatten() {
+        let Ok(children) = std::fs::read_to_string(task.path().join("children")) else {
+            continue;
+        };
+        for raw in children.split_whitespace() {
+            let Ok(pid) = raw.parse::<i32>() else {
+                continue;
+            };
+            let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+                continue;
+            };
+            if cmdline
+                .split(|byte| *byte == 0)
+                .any(|arg| arg.windows(8).any(|window| window == b"MaaTouch"))
+                || cmdline
+                    .split(|byte| *byte == 0)
+                    .any(|arg| arg.windows(9).any(|window| window == b"minitouch"))
+            {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
+/// Stop and reap the adb children captured for this session.
+fn terminate_pids(pids: &[i32]) {
+    for pid in pids {
+        // SAFETY: `pid` was a direct child of this process. Reaping with
+        // WNOHANG first proves it is still our child, so a recycled pid is
+        // never signalled.
+        let status = unsafe { libc::waitpid(*pid, std::ptr::null_mut(), libc::WNOHANG) };
+        if status == 0 {
+            // The child is still alive and is ours; ask it to exit.
+            unsafe {
+                libc::kill(*pid, libc::SIGTERM);
+            }
+        }
+    }
+
+    for pid in pids {
+        let mut reaped = false;
+        for _ in 0..100 {
+            // SAFETY: `pid` is our child; WNOHANG cannot block.
+            let result = unsafe { libc::waitpid(*pid, std::ptr::null_mut(), libc::WNOHANG) };
+            if result == *pid || result == -1 {
+                reaped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !reaped {
+            // SAFETY: the child did not exit within the grace period; SIGKILL
+            // cannot be ignored, and the blocking wait releases the pid.
+            unsafe {
+                libc::kill(*pid, libc::SIGKILL);
+                libc::waitpid(*pid, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("the MaaCore session is closed")]
 pub struct SessionClosed;
-
 enum ActorCommand {
     Connect {
         request: ConnectRequest,
@@ -495,6 +594,14 @@ struct Actor {
     pending_capture: Option<PendingCapture>,
     pending_run: Option<PendingRun>,
     connect_timeout: Duration,
+    /// Address of the current connection, used in a device-lost report.
+    address: Option<String>,
+    /// When the next `AsstConnected` check is due while a chain runs.
+    next_connection_check: Option<Instant>,
+    /// Touch-backend adb children of the current connection, captured while
+    /// alive so they can be reaped even after MaaCore kills them without
+    /// waiting.
+    touch_adb_pids: Vec<i32>,
 }
 
 fn run_actor(
@@ -524,6 +631,9 @@ fn run_actor(
         pending_capture: None,
         pending_run: None,
         connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+        address: None,
+        next_connection_check: None,
+        touch_adb_pids: Vec::new(),
     };
     actor.run();
 }
@@ -560,6 +670,7 @@ impl Actor {
         }
         self.set_state(ConnectState::Idle);
         let _ = self.events.send(SessionEvent::Closed);
+        terminate_pids(&std::mem::take(&mut self.touch_adb_pids));
     }
 
     fn connect(
@@ -576,6 +687,7 @@ impl Actor {
         self.cancel_capture(CaptureError::Core {
             reason: "another connection attempt started".to_owned(),
         });
+        self.address = Some(request.address.clone());
 
         if let Err(reason) = self.api.probe(&request) {
             self.fail(reason.clone());
@@ -682,6 +794,7 @@ impl Actor {
             last_subtask_error: None,
             stopping: false,
         });
+        self.next_connection_check = Some(Instant::now() + POLL_INTERVAL);
         let _ = reply.send(Ok(RunStarted { task_ids }));
     }
 
@@ -710,6 +823,10 @@ impl Actor {
             if let Some(reason) = self.api.take_connection_failure() {
                 self.fail(reason);
             } else if self.api.connected() {
+                // A reconnect has already released the previous MaaTouch
+                // shell; reap it and remember the new one while it is alive.
+                terminate_pids(&std::mem::take(&mut self.touch_adb_pids));
+                self.touch_adb_pids = touch_adb_pids();
                 let device = self.api.device_info();
                 self.set_state(ConnectState::Connected { device });
             } else if now >= deadline {
@@ -719,7 +836,51 @@ impl Actor {
             }
         }
 
+        self.check_connection(now);
         self.poll_capture(now);
+    }
+
+    /// While a task chain runs, ask the core every [`POLL_INTERVAL`] whether
+    /// the device is still connected; a lost device stops the chain.
+    fn check_connection(&mut self, now: Instant) {
+        if self.pending_run.is_none() || !matches!(self.state(), ConnectState::Connected { .. }) {
+            return;
+        }
+        let Some(due) = self.next_connection_check else {
+            return;
+        };
+        if now < due {
+            return;
+        }
+        self.next_connection_check = Some(now + POLL_INTERVAL);
+
+        if !self.api.connected() {
+            self.lose_device();
+        }
+    }
+
+    fn lose_device(&mut self) {
+        let Some(run) = self.pending_run.take() else {
+            return;
+        };
+        let address = self.address.clone().unwrap_or_else(|| "device".to_owned());
+        self.next_connection_check = None;
+        self.cancel_capture(CaptureError::Core {
+            reason: "device disconnected".to_owned(),
+        });
+
+        // Report the state before `AsstStop`: the CLI prints the drop reason
+        // as soon as it sees this event, while the core may still be busy
+        // unwinding its own adb calls.
+        self.set_state(ConnectState::Failed {
+            reason: ConnectFailure::DeviceLost { address },
+        });
+        let _ = self.api.stop();
+        let _ = self
+            .events
+            .send(SessionEvent::Run(RunOutcome::Disconnected {
+                task_ids: run.task_ids,
+            }));
     }
 
     /// Forward every callback message the core produced since the last tick.
@@ -805,6 +966,11 @@ impl Actor {
                     .saturating_duration_since(now)
                     .min(CAPTURE_POLL_INTERVAL),
             );
+        }
+        if self.pending_run.is_some()
+            && let Some(due) = self.next_connection_check
+        {
+            wait = wait.min(due.saturating_duration_since(now));
         }
         wait = wait.min(EVENT_POLL_INTERVAL);
 
@@ -950,15 +1116,35 @@ unsafe extern "C" fn on_core_message(msg_id: i32, details: *const c_char, userda
 }
 
 struct RealCore {
-    // Field order matters: the assistant is destroyed explicitly in `Drop`,
-    // then the callback sink, and only then the library is unloaded.
-    assistant: Option<Assistant>,
-    _sink: Box<CallbackSink>,
+    // `CoreResources` owns the destruction order: assistant, callback object,
+    // library. The callback sink keeps `userdata` valid until `AsstDestroy`
+    // has joined the core's callback thread.
+    resources: CoreResources<Assistant, Box<CallbackSink>, Core>,
     events: EventReceiver,
     failure: Option<ConnectFailure>,
     request: Option<ConnectRequest>,
     device: DeviceInfo,
-    _core: Core,
+}
+
+/// Three resources with a mandated teardown order.
+///
+/// `AsstDestroy` joins the core's callback thread and sends the final
+/// `Destroyed` callback before it returns, so the callback object must still
+/// be alive when the assistant drops. The library must stay loaded until both
+/// are gone. `Drop` takes the fields in that order instead of relying on the
+/// declaration order of the struct that embeds them.
+struct CoreResources<A, S, C> {
+    assistant: Option<A>,
+    callback: Option<S>,
+    library: Option<C>,
+}
+
+impl<A, S, C> Drop for CoreResources<A, S, C> {
+    fn drop(&mut self) {
+        drop(self.assistant.take());
+        drop(self.callback.take());
+        drop(self.library.take());
+    }
 }
 
 impl RealCore {
@@ -998,22 +1184,37 @@ impl RealCore {
         let sink = Box::new(CallbackSink { sender });
         let userdata = (&*sink as *const CallbackSink).cast_mut().cast::<c_void>();
         let assistant = Assistant::create(Some(on_core_message), userdata)?;
+        assistant.set_kill_adb_on_exit(config.kill_adb_on_exit)?;
+
+        // On an early return above, locals drop in reverse declaration order:
+        // assistant, sink, core. That is the order `AsstDestroy` requires.
+        let resources = CoreResources {
+            assistant: Some(assistant),
+            callback: Some(sink),
+            library: Some(core),
+        };
 
         Ok(Self {
-            assistant: Some(assistant),
-            _sink: sink,
+            resources,
             events,
             failure: None,
             request: None,
             device: DeviceInfo::default(),
-            _core: core,
         })
     }
 
     fn assistant(&self) -> Result<&Assistant, String> {
-        self.assistant
+        self.resources
+            .assistant
             .as_ref()
             .ok_or_else(|| "assistant handle is gone".to_owned())
+    }
+
+    fn library(&self) -> &Core {
+        self.resources
+            .library
+            .as_ref()
+            .expect("the library guard lives until teardown")
     }
 
     fn drain_events(&mut self) -> Vec<CoreEvent> {
@@ -1065,17 +1266,9 @@ impl RealCore {
     }
 }
 
-impl Drop for RealCore {
-    fn drop(&mut self) {
-        // Destroy the handle first so no callback can run after the sink drops.
-        self.assistant.take();
-        self._sink.sender.close();
-    }
-}
-
 impl CoreApi for RealCore {
     fn version(&self) -> String {
-        self._core.version().to_owned()
+        self.library().version().to_owned()
     }
 
     fn probe(&mut self, request: &ConnectRequest) -> Result<(), ConnectFailure> {
@@ -1099,7 +1292,8 @@ impl CoreApi for RealCore {
     }
 
     fn connected(&mut self) -> bool {
-        self.assistant
+        self.resources
+            .assistant
             .as_ref()
             .map(Assistant::connected)
             .unwrap_or(false)
@@ -1328,7 +1522,9 @@ mod tests {
         touch_mode: Result<(), String>,
         connect: Result<i32, String>,
         connected_after_polls: usize,
+        disconnect_after_checks: Option<usize>,
         polls: usize,
+        connected_checks: usize,
         failure: Option<ConnectFailure>,
         image: Option<Vec<u8>>,
         events: Vec<CoreEvent>,
@@ -1350,7 +1546,9 @@ mod tests {
                 touch_mode: Ok(()),
                 connect: Ok(1),
                 connected_after_polls: usize::MAX,
+                disconnect_after_checks: None,
                 polls: 0,
+                connected_checks: 0,
                 failure: None,
                 image: None,
                 events: Vec::new(),
@@ -1404,7 +1602,14 @@ mod tests {
 
         fn connected(&mut self) -> bool {
             self.polls += 1;
-            self.polls >= self.connected_after_polls
+            if self.polls < self.connected_after_polls {
+                return false;
+            }
+            self.connected_checks += 1;
+            match self.disconnect_after_checks {
+                Some(limit) => self.connected_checks <= limit,
+                None => true,
+            }
         }
 
         fn append_task(&mut self, task: &TaskSpec) -> Result<i32, String> {
@@ -2055,6 +2260,91 @@ mod tests {
             RunOutcome::Stopped { task_ids: vec![1] }
         );
         assert!(calls.snapshot().contains(&"stop".to_owned()));
+    }
+
+    #[test]
+    fn a_device_lost_while_running_stops_the_chain_and_reports_it() {
+        let core = FakeCore {
+            disconnect_after_checks: Some(1),
+            start_events: vec![CoreEvent::from_message(
+                10001,
+                r#"{"taskchain":"Fight","taskid":1}"#,
+            )],
+            ..FakeCore::ready()
+        };
+        let calls = core.calls.clone();
+        let session = spawn(core);
+        wait_ready(&session);
+        connect_ready(&session);
+
+        let reply = session.run(vec![fight()]).expect("session open");
+        let started = reply.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
+        assert_eq!(started.task_ids, vec![1]);
+
+        assert_eq!(
+            wait_run(&session),
+            RunOutcome::Disconnected { task_ids: vec![1] }
+        );
+        assert!(
+            matches!(
+                session.state(),
+                ConnectState::Failed {
+                    reason: ConnectFailure::DeviceLost { .. }
+                }
+            ),
+            "{:?}",
+            session.state()
+        );
+        assert!(calls.snapshot().contains(&"stop".to_owned()));
+    }
+
+    #[test]
+    fn shutdown_joins_the_actor_and_rejects_later_commands() {
+        let mut session = spawn(FakeCore::default());
+        wait_ready(&session);
+        session.shutdown();
+        assert!(session.capture().is_err());
+    }
+
+    #[test]
+    fn fake_core_teardown_destroys_the_assistant_before_the_callback_object() {
+        struct Probe {
+            name: &'static str,
+            trace: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.trace.lock().expect("trace lock").push(self.name);
+            }
+        }
+
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        {
+            let _resources = CoreResources {
+                assistant: Some(Probe {
+                    name: "AsstDestroy",
+                    trace: Arc::clone(&trace),
+                }),
+                callback: Some(Probe {
+                    name: "callback object released",
+                    trace: Arc::clone(&trace),
+                }),
+                library: Some(Probe {
+                    name: "library guard dropped",
+                    trace: Arc::clone(&trace),
+                }),
+            };
+        }
+
+        assert_eq!(
+            *trace.lock().expect("trace lock"),
+            [
+                "AsstDestroy",
+                "callback object released",
+                "library guard dropped"
+            ]
+        );
     }
 
     #[test]
