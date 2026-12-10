@@ -3,7 +3,7 @@
 从"什么都没有"到"Linux 上可日常使用的 MAA 客户端"。**每完成一项就把 `[ ]` 改成 `[x]`**，并在 PR 里勾掉。
 范围以 [功能地图](docs/research/02-feature-parity.md) 为基准，架构见 [04-architecture-plan](docs/research/04-architecture-plan.md)。
 
-进度：`M0 0/12 · M1 0/14 · M2 0/16 · M3 0/12 · M4 0/8`
+进度：`M0 11/11 · M1 0/15 · M2 0/18 · M3 0/12 · M4 0/8`
 
 ---
 
@@ -11,18 +11,17 @@
 
 目标：终端里看到完整任务流，不要求界面好看。
 
-- [ ] workspace 与 crate 划分（`maa-sys` 依赖 pin、`runtime`、`app`、`ui-kit`）
-- [ ] FFI 层：`libloading` 加载 `libMaaCore.so`，封装 26 个现代 API
-- [ ] 运行时目录：XDG 布局 + `MAA4LINUX_DATA_DIR` 覆盖
-- [ ] core 获取：下载官方 `MAA-v*-linux-x86_64.tar.gz`（断点续传 + 进度 + 校验）
-- [ ] 资源获取：解压后的 `resource/` 校验（`tasks/tasks.json` 存在性）
-- [ ] 初始化顺序：`AsstSetUserDir` → `SetStaticOption` → `AsstLoadResource`
-- [ ] 回调线程 → 有界 channel → 事件路由（`MessageKind` + `what` 字段）
-- [ ] 任务参数 JSON 构造（`StartUp` / `Fight`）
-- [ ] `AsstAsyncConnect` + 连接状态机（超时、失败原因）
-- [ ] 日志落盘：读 `<user>/debug/asst.log` 尾部（增量 tail）
-- [ ] `.desktop` 文件 + 图标，能作为应用启动
-- [ ] 冒烟测试：AVD 上跑通"连接 → 启动游戏 → 理智作战 → 关闭"
+- [x] workspace 与 crate 划分（`maa-sys` 依赖 pin、`runtime`、`app`、`ui-kit`）
+- [x] FFI 层：`libloading` 加载 `libMaaCore.so`，封装 26 个现代 API
+- [x] 运行时目录：XDG 布局 + `MAA4LINUX_DATA_DIR` 覆盖
+- [x] core 获取：下载官方 `MAA-v*-linux-x86_64.tar.gz`（断点续传 + 进度 + 校验）
+- [x] 资源获取：解压后的 `resource/` 校验（`tasks/tasks.json` 存在性）
+- [x] 初始化顺序：`AsstSetUserDir` → `SetStaticOption` → `AsstLoadResource`
+- [x] 回调线程 → 有界 channel → 事件路由（`MessageKind` + `what` 字段）
+- [x] 任务参数 JSON 构造（`StartUp` / `Fight`）
+- [x] `AsstAsyncConnect` + 连接状态机（超时、失败原因）
+- [x] 日志落盘：读 `<user>/debug/asst.log` 尾部（增量 tail）
+- [x] 冒烟测试：AVD 上跑通“连接 → 截图 → `StartUp` 到登录界面超时”；`Fight` 参数被核心接受（真机执行见 M2）
 
 ## M1 MVP（能替代 WPF 的日常使用）
 
@@ -39,12 +38,14 @@
 - [ ] 任务卡：领取奖励（日常 / 周常 / 邮件）
 - [ ] 开始 / 停止 + 状态机（Idle / Running / Stopping）
 - [ ] 日志面板：`uniform_list` 虚拟化 + 等级着色 + 自动滚底
-- [ ] 连接页：ADB 路径探测、地址历史、触控模式、截图模式、连接测试
+- [ ] 连接页：ADB 路径探测、地址历史、触控模式、连接测试
 - [ ] 设置：界面（主题 / 语言）、启动（自启）
 - [ ] 单实例 + 二次启动激活已有窗口
+- [ ] `.desktop` 文件 + 图标，能作为应用启动
 
 ## M2 完整一键长草（接近 1:1）
 
+- [ ] 真机验证：`Fight` 在模拟器/真机上完整跑通（M0 只验证参数被核心接受）
 - [ ] 任务卡：关闭游戏
 - [ ] 任务卡：肉鸽（集成战略）
 - [ ] 任务卡：生息演算

@@ -1,0 +1,804 @@
+//! Strongly typed task parameters for the two tasks `maa4linux run` exposes.
+//!
+//! MaaCore accepts one JSON object per `AsstAppendTask`; this module owns the
+//! field names so a typo cannot silently reach the core. The CLI spec grammar
+//! is deliberately tiny:
+//!
+//! ```text
+//! StartUp
+//! StartUp{client_type="Official",account_name="doctor"}
+//! Fight{stage="1-7",times=6,medicine=1,series=6}
+//! ```
+//!
+//! Values are strings in double (or single) quotes, integers, or `true` /
+//! `false`. Invalid combinations are rejected here, before any core call.
+
+use std::fmt;
+
+use serde_json::{Map, Value, json};
+
+/// Task types this client exposes in M0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TaskType {
+    StartUp,
+    Fight,
+}
+
+impl TaskType {
+    /// Exact string MaaCore expects in `AsstAppendTask`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StartUp => "StartUp",
+            Self::Fight => "Fight",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "StartUp" => Some(Self::StartUp),
+            "Fight" => Some(Self::Fight),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for TaskType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `StartUp` parameters.
+///
+/// `client_type` defaults to the official client and `start_game_enabled` to
+/// `true`: `run --task StartUp` should launch the game, not only wait for a
+/// main screen that is already there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartUpParams {
+    pub client_type: String,
+    pub account_name: Option<String>,
+    pub start_game_enabled: bool,
+}
+
+impl Default for StartUpParams {
+    fn default() -> Self {
+        Self {
+            client_type: "Official".to_owned(),
+            account_name: None,
+            start_game_enabled: true,
+        }
+    }
+}
+
+/// `Fight` parameters.
+///
+/// `series` is the in-game auto-battle count ("代理指挥" / 连战): `-1` keeps
+/// the current setting, `0` picks the maximum available, `1..=10` is
+/// explicit. It is omitted when the user does not set it, so MaaCore's
+/// default (1) applies.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FightParams {
+    pub stage: String,
+    pub times: Option<i32>,
+    pub medicine: i32,
+    pub stone: i32,
+    pub series: Option<i32>,
+    pub client_type: Option<String>,
+}
+
+impl FightParams {
+    /// A fight that runs `times` times on `stage`.
+    pub fn new(stage: impl Into<String>, times: i32) -> Self {
+        Self {
+            stage: stage.into(),
+            times: Some(times),
+            ..Self::default()
+        }
+    }
+
+    fn validate(&self) -> Result<(), TaskSpecError> {
+        if self.stage.trim().is_empty() {
+            return Err(TaskSpecError::invalid(
+                TaskType::Fight,
+                "stage 不能为空（例如 stage=\"1-7\"）",
+            ));
+        }
+        if let Some(times) = self.times
+            && times <= 0
+        {
+            return Err(TaskSpecError::invalid(
+                TaskType::Fight,
+                format!("times 必须大于 0，收到 {times}"),
+            ));
+        }
+        if self.medicine < 0 {
+            return Err(TaskSpecError::invalid(
+                TaskType::Fight,
+                "medicine 不能为负数",
+            ));
+        }
+        if self.stone < 0 {
+            return Err(TaskSpecError::invalid(TaskType::Fight, "stone 不能为负数"));
+        }
+        if self.medicine > 0 && self.stone > 0 {
+            return Err(TaskSpecError::invalid(
+                TaskType::Fight,
+                "不能同时使用理智药（medicine）和源石（stone）：二者会争抢同一份理智",
+            ));
+        }
+        if let Some(series) = self.series
+            && !(-1..=10).contains(&series)
+        {
+            return Err(TaskSpecError::invalid(
+                TaskType::Fight,
+                format!("series（代理指挥连战次数）必须在 -1 到 10 之间，收到 {series}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn params_json(&self) -> Value {
+        let mut object = Map::new();
+        object.insert("stage".to_owned(), json!(self.stage));
+
+        if let Some(times) = self.times {
+            object.insert("times".to_owned(), json!(times));
+        }
+        if self.medicine > 0 {
+            object.insert("medicine".to_owned(), json!(self.medicine));
+        }
+        if self.stone > 0 {
+            object.insert("stone".to_owned(), json!(self.stone));
+        }
+        if let Some(series) = self.series {
+            object.insert("series".to_owned(), json!(series));
+        }
+        if let Some(client_type) = self
+            .client_type
+            .as_ref()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            object.insert("client_type".to_owned(), json!(client_type));
+        }
+
+        Value::Object(object)
+    }
+}
+
+impl StartUpParams {
+    fn validate(&self) -> Result<(), TaskSpecError> {
+        if self.client_type.trim().is_empty() {
+            return Err(TaskSpecError::invalid(
+                TaskType::StartUp,
+                "client_type 不能为空（例如 Official、Bilibili）",
+            ));
+        }
+        if self
+            .account_name
+            .as_ref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err(TaskSpecError::invalid(
+                TaskType::StartUp,
+                "account_name 不能为空字符串",
+            ));
+        }
+        Ok(())
+    }
+
+    fn params_json(&self) -> Value {
+        let mut object = Map::new();
+        if let Some(client_type) = Some(self.client_type.trim()).filter(|value| !value.is_empty()) {
+            object.insert("client_type".to_owned(), json!(client_type));
+        }
+        if let Some(account_name) = self
+            .account_name
+            .as_ref()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            object.insert("account_name".to_owned(), json!(account_name));
+        }
+        object.insert(
+            "start_game_enabled".to_owned(),
+            json!(self.start_game_enabled),
+        );
+
+        Value::Object(object)
+    }
+}
+
+/// One appendable task, already typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskSpec {
+    StartUp(StartUpParams),
+    Fight(FightParams),
+}
+
+impl TaskSpec {
+    pub fn task_type(&self) -> TaskType {
+        match self {
+            Self::StartUp(_) => TaskType::StartUp,
+            Self::Fight(_) => TaskType::Fight,
+        }
+    }
+
+    /// Reject combinations the core would either reject or misuse.
+    pub fn validate(&self) -> Result<(), TaskSpecError> {
+        match self {
+            Self::StartUp(params) => params.validate(),
+            Self::Fight(params) => params.validate(),
+        }
+    }
+
+    /// Parameters exactly as serialized for `AsstAppendTask`.
+    pub fn params_json(&self) -> Value {
+        match self {
+            Self::StartUp(params) => params.params_json(),
+            Self::Fight(params) => params.params_json(),
+        }
+    }
+
+    /// Serialized `AsstAppendTask` parameters (a JSON object).
+    pub fn params(&self) -> String {
+        self.params_json().to_string()
+    }
+
+    /// Parse one `--task` spec.
+    pub fn parse(text: &str) -> Result<Self, TaskSpecError> {
+        let mut parser = Parser::new(text);
+
+        parser.skip_ws();
+        let Some(name) = parser.ident() else {
+            return Err(TaskSpecError::Empty);
+        };
+        let Some(task_type) = TaskType::parse(&name) else {
+            return Err(TaskSpecError::UnknownTaskType { name });
+        };
+
+        parser.skip_ws();
+        let fields = if parser.peek() == Some('{') {
+            parser.fields()?
+        } else {
+            Vec::new()
+        };
+
+        parser.skip_ws();
+        if !parser.at_end() {
+            return Err(TaskSpecError::syntax(text, "任务名或 `}` 之后还有多余内容"));
+        }
+
+        let spec = match task_type {
+            TaskType::StartUp => StartUpParams::from_fields(&fields).map(Self::StartUp),
+            TaskType::Fight => FightParams::from_fields(&fields).map(Self::Fight),
+        }?;
+        spec.validate()?;
+        Ok(spec)
+    }
+}
+
+impl fmt::Display for TaskSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.task_type().as_str())
+    }
+}
+
+impl StartUpParams {
+    fn from_fields(fields: &[(String, ParsedValue)]) -> Result<Self, TaskSpecError> {
+        let mut params = Self::default();
+        for (field, value) in fields {
+            match field.as_str() {
+                "client_type" => {
+                    params.client_type = value.string(TaskType::StartUp, field)?;
+                }
+                "account_name" => {
+                    params.account_name = Some(value.string(TaskType::StartUp, field)?);
+                }
+                "start_game_enabled" => {
+                    params.start_game_enabled = value.boolean(TaskType::StartUp, field)?;
+                }
+                other => {
+                    return Err(TaskSpecError::UnknownField {
+                        task: TaskType::StartUp,
+                        field: other.to_owned(),
+                        supported: "client_type, account_name, start_game_enabled",
+                    });
+                }
+            }
+        }
+        Ok(params)
+    }
+}
+
+impl FightParams {
+    fn from_fields(fields: &[(String, ParsedValue)]) -> Result<Self, TaskSpecError> {
+        let mut params = Self::default();
+        for (field, value) in fields {
+            match field.as_str() {
+                "stage" => params.stage = value.string(TaskType::Fight, field)?.trim().to_owned(),
+                "times" => params.times = Some(value.int(TaskType::Fight, field)?),
+                "medicine" => params.medicine = value.int(TaskType::Fight, field)?,
+                "stone" => params.stone = value.int(TaskType::Fight, field)?,
+                "series" => params.series = Some(value.int(TaskType::Fight, field)?),
+                "client_type" => {
+                    params.client_type = Some(value.string(TaskType::Fight, field)?);
+                }
+                other => {
+                    return Err(TaskSpecError::UnknownField {
+                        task: TaskType::Fight,
+                        field: other.to_owned(),
+                        supported: "stage, times, medicine, stone, series, client_type",
+                    });
+                }
+            }
+        }
+        Ok(params)
+    }
+}
+
+/// Why a task spec could not be parsed or accepted.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TaskSpecError {
+    #[error("task spec is empty; expected `StartUp` or `Fight{{stage=\"1-7\",times=6}}`")]
+    Empty,
+
+    #[error("unknown task type `{name}`; supported: StartUp, Fight")]
+    UnknownTaskType { name: String },
+
+    #[error("invalid task spec: {reason}")]
+    Syntax { reason: String },
+
+    #[error("unknown field `{field}` for {task}; supported: {supported}")]
+    UnknownField {
+        task: TaskType,
+        field: String,
+        supported: &'static str,
+    },
+
+    #[error("field `{field}` of {task} expects {expected}, got {got}")]
+    Value {
+        task: TaskType,
+        field: String,
+        expected: &'static str,
+        got: String,
+    },
+
+    #[error("invalid {task} parameters: {reason}")]
+    Invalid { task: TaskType, reason: String },
+}
+
+impl TaskSpecError {
+    fn syntax(spec: &str, reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self::Syntax {
+            reason: format!("`{spec}`: {reason}"),
+        }
+    }
+
+    fn invalid(task: TaskType, reason: impl Into<String>) -> Self {
+        Self::Invalid {
+            task,
+            reason: reason.into(),
+        }
+    }
+}
+
+enum ParsedValue {
+    String(String),
+    Integer(i32),
+    Bool(bool),
+}
+
+impl ParsedValue {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::String(_) => "a quoted string",
+            Self::Integer(_) => "an integer",
+            Self::Bool(_) => "true or false",
+        }
+    }
+
+    fn got(&self) -> String {
+        match self {
+            Self::String(value) => format!("\"{value}\""),
+            Self::Integer(value) => value.to_string(),
+            Self::Bool(value) => value.to_string(),
+        }
+    }
+
+    fn string(&self, task: TaskType, field: &str) -> Result<String, TaskSpecError> {
+        match self {
+            Self::String(value) => Ok(value.clone()),
+            other => Err(TaskSpecError::Value {
+                task,
+                field: field.to_owned(),
+                expected: other.kind(),
+                got: other.got(),
+            }),
+        }
+    }
+
+    fn int(&self, task: TaskType, field: &str) -> Result<i32, TaskSpecError> {
+        match self {
+            Self::Integer(value) => Ok(*value),
+            other => Err(TaskSpecError::Value {
+                task,
+                field: field.to_owned(),
+                expected: other.kind(),
+                got: other.got(),
+            }),
+        }
+    }
+
+    fn boolean(&self, task: TaskType, field: &str) -> Result<bool, TaskSpecError> {
+        match self {
+            Self::Bool(value) => Ok(*value),
+            other => Err(TaskSpecError::Value {
+                task,
+                field: field.to_owned(),
+                expected: other.kind(),
+                got: other.got(),
+            }),
+        }
+    }
+}
+
+struct Parser<'a> {
+    input: &'a str,
+    position: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self { input, position: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.input[self.position..]
+    }
+
+    fn at_end(&self) -> bool {
+        self.position >= self.input.len()
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.position += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(ch) if ch.is_whitespace()) {
+            self.bump();
+        }
+    }
+
+    fn ident(&mut self) -> Option<String> {
+        let start = self.position;
+        let mut chars = self.rest().char_indices();
+        let (_, first) = chars.next()?;
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return None;
+        }
+        let mut end = self.position + first.len_utf8();
+        for (offset, ch) in chars {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                end = self.position + offset + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        self.position = end;
+        Some(self.input[start..end].to_owned())
+    }
+
+    fn fields(&mut self) -> Result<Vec<(String, ParsedValue)>, TaskSpecError> {
+        let spec = self.input.trim();
+        if self.bump() != Some('{') {
+            return Err(TaskSpecError::syntax(spec, "expected `{`"));
+        }
+
+        let mut fields = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some('}') => {
+                    self.bump();
+                    return Ok(fields);
+                }
+                None => return Err(TaskSpecError::syntax(spec, "unclosed `{`")),
+                _ => {}
+            }
+
+            let Some(field) = self.ident() else {
+                return Err(TaskSpecError::syntax(spec, "expected a field name"));
+            };
+            self.skip_ws();
+            if self.bump() != Some('=') {
+                return Err(TaskSpecError::syntax(
+                    spec,
+                    format!("field `{field}` is missing `=`"),
+                ));
+            }
+            self.skip_ws();
+            let value = self.value(spec)?;
+
+            if fields.iter().any(|(existing, _)| existing == &field) {
+                return Err(TaskSpecError::syntax(
+                    spec,
+                    format!("field `{field}` is set more than once"),
+                ));
+            }
+            fields.push((field, value));
+
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.bump();
+                }
+                Some('}') => {}
+                Some(other) => {
+                    return Err(TaskSpecError::syntax(
+                        spec,
+                        format!("expected `,` or `}}` after a field, got `{other}`"),
+                    ));
+                }
+                None => return Err(TaskSpecError::syntax(spec, "unclosed `{`")),
+            }
+        }
+    }
+
+    fn value(&mut self, spec: &str) -> Result<ParsedValue, TaskSpecError> {
+        match self.peek() {
+            Some('"' | '\'') => self.quoted(spec).map(ParsedValue::String),
+            Some(_) => {
+                let start = self.position;
+                while matches!(self.peek(), Some(ch) if !matches!(ch, ',' | '}' | ' ') && !ch.is_whitespace())
+                {
+                    self.bump();
+                }
+                let token = &self.input[start..self.position];
+                if token.is_empty() {
+                    return Err(TaskSpecError::syntax(spec, "expected a value"));
+                }
+                match token {
+                    "true" => Ok(ParsedValue::Bool(true)),
+                    "false" => Ok(ParsedValue::Bool(false)),
+                    _ => token.parse::<i64>().map_or_else(
+                        |_| {
+                            Err(TaskSpecError::syntax(
+                                spec,
+                                format!(
+                                    "unquoted value `{token}`; strings need double quotes, numbers and booleans do not"
+                                ),
+                            ))
+                        },
+                        |value| {
+                            i32::try_from(value).map(ParsedValue::Integer).map_err(|_| {
+                                TaskSpecError::syntax(
+                                    spec,
+                                    format!("integer `{value}` does not fit in a 32-bit field"),
+                                )
+                            })
+                        },
+                    ),
+                }
+            }
+            None => Err(TaskSpecError::syntax(spec, "expected a value")),
+        }
+    }
+
+    fn quoted(&mut self, spec: &str) -> Result<String, TaskSpecError> {
+        let Some(quote) = self.bump() else {
+            return Err(TaskSpecError::syntax(spec, "unterminated string"));
+        };
+        let mut value = String::new();
+
+        loop {
+            let Some(ch) = self.bump() else {
+                return Err(TaskSpecError::syntax(spec, "unterminated string"));
+            };
+            if ch == quote {
+                return Ok(value);
+            }
+            if ch != '\\' {
+                value.push(ch);
+                continue;
+            }
+            let Some(escaped) = self.bump() else {
+                return Err(TaskSpecError::syntax(spec, "unterminated escape"));
+            };
+            value.push(match escaped {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '\\' => '\\',
+                '"' => '"',
+                '\'' => '\'',
+                other => other,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_defaults_launch_the_official_client() {
+        let spec = TaskSpec::parse("StartUp").expect("valid");
+
+        assert_eq!(spec.task_type(), TaskType::StartUp);
+        let TaskSpec::StartUp(params) = &spec else {
+            panic!("expected StartUp");
+        };
+        assert_eq!(params.client_type, "Official");
+        assert!(params.start_game_enabled);
+        assert_eq!(
+            spec.params_json(),
+            json!({"client_type": "Official", "start_game_enabled": true})
+        );
+    }
+
+    #[test]
+    fn startup_fields_are_typed() {
+        let spec = TaskSpec::parse(
+            r#"StartUp { client_type = "Bilibili", account_name = "doctor", start_game_enabled = false }"#,
+        )
+        .expect("valid");
+
+        assert_eq!(
+            spec.params_json(),
+            json!({
+                "client_type": "Bilibili",
+                "account_name": "doctor",
+                "start_game_enabled": false,
+            })
+        );
+    }
+
+    #[test]
+    fn fight_acceptance_spec_serializes_stage_and_times() {
+        let spec = TaskSpec::parse(r#"Fight{stage="1-7",times=6}"#).expect("valid");
+
+        assert_eq!(spec.task_type(), TaskType::Fight);
+        assert_eq!(spec.params(), r#"{"stage":"1-7","times":6}"#);
+        assert_eq!(spec.params_json(), json!({"stage": "1-7", "times": 6}));
+    }
+
+    #[test]
+    fn fight_expresses_medicine_stone_and_auto_battle() {
+        let medicine =
+            TaskSpec::parse(r#"Fight{stage="CE-6",times=3,medicine=2,series=6}"#).expect("valid");
+        assert_eq!(
+            medicine.params_json(),
+            json!({"stage": "CE-6", "times": 3, "medicine": 2, "series": 6})
+        );
+
+        let stone = TaskSpec::parse(r#"Fight{stage="1-7",stone=2,series=-1}"#).expect("valid");
+        assert_eq!(
+            stone.params_json(),
+            json!({"stage": "1-7", "stone": 2, "series": -1})
+        );
+    }
+
+    #[test]
+    fn fight_without_times_runs_until_stopped() {
+        let spec = TaskSpec::parse(r#"Fight{stage="1-7"}"#).expect("valid");
+        assert_eq!(spec.params_json(), json!({"stage": "1-7"}));
+    }
+
+    #[test]
+    fn strings_accept_single_quotes_and_escapes() {
+        let spec = TaskSpec::parse(r#"Fight{stage='1-7',client_type="Official"}"#).expect("valid");
+        assert_eq!(
+            spec.params_json(),
+            json!({"stage": "1-7", "client_type": "Official"})
+        );
+    }
+
+    #[test]
+    fn an_empty_stage_is_rejected_locally() {
+        let error = TaskSpec::parse(r#"Fight{stage="",times=6}"#).expect_err("must fail");
+        assert!(matches!(
+            error,
+            TaskSpecError::Invalid {
+                task: TaskType::Fight,
+                ..
+            }
+        ));
+        assert!(error.to_string().contains("stage"));
+    }
+
+    #[test]
+    fn zero_or_negative_times_are_rejected_locally() {
+        for spec in [
+            r#"Fight{stage="1-7",times=0}"#,
+            r#"Fight{stage="1-7",times=-1}"#,
+        ] {
+            let error = TaskSpec::parse(spec).expect_err("must fail");
+            assert!(error.to_string().contains("times"), "{error}");
+        }
+    }
+
+    #[test]
+    fn stone_and_medicine_conflict_is_rejected_locally() {
+        let error =
+            TaskSpec::parse(r#"Fight{stage="1-7",medicine=1,stone=1}"#).expect_err("must fail");
+        assert!(matches!(
+            error,
+            TaskSpecError::Invalid {
+                task: TaskType::Fight,
+                ..
+            }
+        ));
+        assert!(error.to_string().contains("medicine"), "{error}");
+        assert!(error.to_string().contains("stone"), "{error}");
+    }
+
+    #[test]
+    fn out_of_range_series_is_rejected_locally() {
+        for spec in [
+            r#"Fight{stage="1-7",series=-2}"#,
+            r#"Fight{stage="1-7",series=11}"#,
+        ] {
+            let error = TaskSpec::parse(spec).expect_err("must fail");
+            assert!(error.to_string().contains("series"), "{error}");
+        }
+    }
+
+    #[test]
+    fn unknown_types_fields_and_values_are_rejected() {
+        assert!(matches!(
+            TaskSpec::parse("Recruit"),
+            Err(TaskSpecError::UnknownTaskType { .. })
+        ));
+        assert!(matches!(
+            TaskSpec::parse(r#"Fight{bogus=1}"#),
+            Err(TaskSpecError::UnknownField { .. })
+        ));
+        assert!(matches!(
+            TaskSpec::parse(r#"Fight{stage=1-7}"#),
+            Err(TaskSpecError::Syntax { .. })
+        ));
+        assert!(matches!(
+            TaskSpec::parse(r#"Fight{stage="1-7"times=6}"#),
+            Err(TaskSpecError::Syntax { .. })
+        ));
+        assert!(matches!(
+            TaskSpec::parse(r#"Fight{stage="1-7",stage="1-6"}"#),
+            Err(TaskSpecError::Syntax { .. })
+        ));
+        assert!(matches!(TaskSpec::parse(""), Err(TaskSpecError::Empty)));
+        assert!(matches!(
+            TaskSpec::parse("Fight"),
+            Err(TaskSpecError::Invalid { .. })
+        ));
+    }
+
+    #[test]
+    fn programmatic_params_are_validated_before_reaching_the_core() {
+        let invalid = TaskSpec::Fight(FightParams {
+            stage: String::new(),
+            times: Some(6),
+            ..FightParams::default()
+        });
+        assert!(invalid.validate().is_err());
+
+        let negative_medicine = TaskSpec::Fight(FightParams {
+            stage: "1-7".to_owned(),
+            medicine: -1,
+            ..FightParams::default()
+        });
+        assert!(negative_medicine.validate().is_err());
+
+        let valid = TaskSpec::Fight(FightParams::new("1-7", 6));
+        assert_eq!(valid.validate(), Ok(()));
+    }
+}

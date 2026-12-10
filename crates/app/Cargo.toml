@@ -1,0 +1,26 @@
+[package]
+name = "maa4linux"
+description = "Linux client for MaaAssistantArknights"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "maa4linux"
+path = "src/main.rs"
+
+[dependencies]
+crossbeam-channel.workspace = true
+flate2.workspace = true
+libc.workspace = true
+maa = { path = "../maa" }
+serde_json.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
