@@ -1,5 +1,7 @@
 //! `runtime info`: verify a runtime directory and read MaaCore's version.
 
+pub mod install;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

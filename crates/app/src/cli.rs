@@ -1,4 +1,4 @@
-//! Command-line parsing. Only `runtime info` exists in M0 slice 1.
+//! Command-line parsing. `runtime info` and `runtime install` exist today.
 
 use std::fmt;
 
@@ -7,19 +7,24 @@ maa4linux — MaaCore runtime and task CLI
 
 Usage:
   maa4linux runtime info [--json]
+  maa4linux runtime install [--force] [--from <目录|tar.gz>]
 
 Commands:
-  runtime info    Show the resolved runtime directory and the MaaCore version
+  runtime info     Show the resolved runtime directory and the MaaCore version
+  runtime install  Download and verify a runtime, or take over an existing one
 
 Options:
-  --json          Print one JSON object on a single line
-  -h, --help      Show this help
+  --json           Print one JSON object on a single line
+  --force          Reinstall even when the runtime already exists
+  --from <path>    Use an existing MAA directory or a local .tar.gz package
+  -h, --help       Show this help
 ";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Help,
     RuntimeInfo { json: bool },
+    RuntimeInstall { force: bool, from: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +32,7 @@ pub enum CliError {
     MissingCommand,
     UnknownCommand(String),
     UnexpectedArgument(String),
+    MissingValue(&'static str),
 }
 
 impl fmt::Display for CliError {
@@ -35,6 +41,7 @@ impl fmt::Display for CliError {
             Self::MissingCommand => write!(f, "missing command; expected `runtime info`"),
             Self::UnknownCommand(command) => write!(f, "unknown command: {command}"),
             Self::UnexpectedArgument(argument) => write!(f, "unexpected argument: {argument}"),
+            Self::MissingValue(option) => write!(f, "missing value for {option}"),
         }
     }
 }
@@ -71,10 +78,14 @@ fn parse_runtime(args: impl Iterator<Item = String>) -> Result<Command, CliError
         return Err(CliError::MissingCommand);
     };
 
-    if subcommand != "info" {
-        return Err(CliError::UnknownCommand(format!("runtime {subcommand}")));
+    match subcommand.as_str() {
+        "info" => parse_info(args),
+        "install" => parse_install(args),
+        other => Err(CliError::UnknownCommand(format!("runtime {other}"))),
     }
+}
 
+fn parse_info(args: impl Iterator<Item = String>) -> Result<Command, CliError> {
     let mut json = false;
     for argument in args {
         match argument.as_str() {
@@ -85,6 +96,37 @@ fn parse_runtime(args: impl Iterator<Item = String>) -> Result<Command, CliError
     }
 
     Ok(Command::RuntimeInfo { json })
+}
+
+fn parse_install(mut args: impl Iterator<Item = String>) -> Result<Command, CliError> {
+    let mut force = false;
+    let mut from = None;
+
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--force" if !force => force = true,
+            "--from" => {
+                if from.is_some() {
+                    return Err(CliError::UnexpectedArgument(argument));
+                }
+                let value = args.next().ok_or(CliError::MissingValue("--from"))?;
+                from = Some(value);
+            }
+            "-h" | "--help" => return Ok(Command::Help),
+            other => {
+                if let Some(value) = other.strip_prefix("--from=") {
+                    if from.is_some() {
+                        return Err(CliError::UnexpectedArgument(argument));
+                    }
+                    from = Some(value.to_owned());
+                } else {
+                    return Err(CliError::UnexpectedArgument(argument));
+                }
+            }
+        }
+    }
+
+    Ok(Command::RuntimeInstall { force, from })
 }
 
 fn reject_extra(mut args: impl Iterator<Item = String>) -> Result<(), CliError> {
@@ -129,9 +171,49 @@ mod tests {
     }
 
     #[test]
+    fn runtime_install_is_parsed() {
+        assert_eq!(
+            parse_args(&["runtime", "install"]),
+            Ok(Command::RuntimeInstall {
+                force: false,
+                from: None
+            })
+        );
+        assert_eq!(
+            parse_args(&["runtime", "install", "--force"]),
+            Ok(Command::RuntimeInstall {
+                force: true,
+                from: None
+            })
+        );
+        assert_eq!(
+            parse_args(&["runtime", "install", "--from", "/opt/maa"]),
+            Ok(Command::RuntimeInstall {
+                force: false,
+                from: Some("/opt/maa".to_owned())
+            })
+        );
+        assert_eq!(
+            parse_args(&["runtime", "install", "--force", "--from=/tmp/maa.tar.gz"]),
+            Ok(Command::RuntimeInstall {
+                force: true,
+                from: Some("/tmp/maa.tar.gz".to_owned())
+            })
+        );
+    }
+
+    #[test]
+    fn install_without_a_from_value_is_rejected() {
+        assert_eq!(
+            parse_args(&["runtime", "install", "--from"]),
+            Err(CliError::MissingValue("--from"))
+        );
+    }
+
+    #[test]
     fn unknown_commands_are_rejected() {
         assert!(matches!(
-            parse_args(&["runtime", "install"]),
+            parse_args(&["runtime", "remove"]),
             Err(CliError::UnknownCommand(_))
         ));
         assert!(matches!(
