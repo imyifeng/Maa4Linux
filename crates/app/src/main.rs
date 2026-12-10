@@ -2,6 +2,7 @@ mod cli;
 mod config;
 mod connect;
 mod events;
+mod launch;
 mod logs;
 mod paths;
 mod run;

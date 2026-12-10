@@ -10,16 +10,14 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use maa::{
-    ConnectFailure, ConnectRequest, ConnectState, RunOutcome, Session, SessionEvent, TaskError,
-};
+use maa::{ConnectFailure, ConnectState, RunOutcome, Session, SessionEvent, TaskError};
 use serde_json::json;
 
 use crate::AppError;
 use crate::cli::RunArgs;
 use crate::config::Config;
-use crate::connect;
 use crate::events::Printer;
+use crate::launch::{self, Started};
 use crate::paths::{Env, RuntimeLayout};
 use crate::signals;
 use crate::state;
@@ -65,46 +63,12 @@ pub fn run(args: RunArgs) -> Result<u8, AppError> {
         source,
     })?;
     let layout = RuntimeLayout::resolve(&config, &env)?;
-    let mut session = connect::spawn_session(&config, &layout)?;
+    let (request, timeout) = launch::Overrides::from(&args).resolve(&config.connection);
 
-    let json = args.json;
-    let printer = Printer::new(json);
-    let version = connect::wait_for_ready(&session)?;
-    status(json, format!("core: {version}"));
-
-    let connection = config.connection.clone();
-    let request = ConnectRequest {
-        adb_path: args.adb_path.unwrap_or(connection.adb_path),
-        address: args.address.unwrap_or(connection.address),
-        config_name: args.config_name.unwrap_or(connection.config_name),
-        touch_mode: args.touch_mode.unwrap_or(connection.touch_mode),
-    };
-    let timeout = args.timeout.unwrap_or(connection.timeout);
-
-    let ack = session
-        .connect(request.clone(), timeout)
-        .map_err(|_| AppError::Init("the core actor stopped".to_owned()))?;
-    ack.recv().map_err(|_| {
-        AppError::Connect(ConnectFailure::CoreFailed {
-            detail: "the core actor stopped before connecting".to_owned(),
-        })
-    })??;
-
-    status(
-        json,
-        format!(
-            "connecting to {} (touch {}, timeout {:?})...",
-            request.address, request.touch_mode, timeout
-        ),
-    );
-    let device = connect::wait_for_connection(&session, None)?;
-    status(json, format!("connected:  {}", request.address));
-    if let Some(uuid) = device.uuid {
-        status(json, format!("uuid:       {uuid}"));
-    }
-    if let Some((width, height)) = device.resolution {
-        status(json, format!("resolution: {width}x{height}"));
-    }
+    let as_json = args.json;
+    let printer = Printer::new(as_json);
+    let Started { mut session, .. } =
+        launch::start(&config, &layout, &request, timeout, None, as_json)?;
 
     let reply = session.run(args.tasks).map_err(|_| AppError::TaskFailed {
         detail: "the core actor stopped before the tasks started".to_owned(),
@@ -116,7 +80,7 @@ pub fn run(args: RunArgs) -> Result<u8, AppError> {
         Ok(started) => started,
         Err(error) => return Err(map_task_error(error)),
     };
-    status(json, format!("tasks:      {:?}", started.task_ids));
+    launch::status(as_json, format!("tasks:      {:?}", started.task_ids));
 
     let run_state = state::RunState::current(request.address.clone());
     if let Some(run_state) = run_state {
@@ -131,10 +95,10 @@ pub fn run(args: RunArgs) -> Result<u8, AppError> {
         data_root: layout.data_root.clone(),
     };
 
-    follow(&mut session, &printer, json)
+    follow(&mut session, &printer, as_json)
 }
 
-fn follow(session: &mut Session, printer: &Printer, json: bool) -> Result<u8, AppError> {
+fn follow(session: &mut Session, printer: &Printer, as_json: bool) -> Result<u8, AppError> {
     let mut interrupted = false;
     let mut stop_deadline: Option<Instant> = None;
 
@@ -143,18 +107,18 @@ fn follow(session: &mut Session, printer: &Printer, json: bool) -> Result<u8, Ap
 
         if signals_seen > 0 && !interrupted {
             interrupted = true;
-            status(json, "收到停止请求（Ctrl-C 或 SIGTERM），正在停止任务…");
+            launch::status(as_json, "收到停止请求（Ctrl-C 或 SIGTERM），正在停止任务…");
             match session.stop() {
                 Ok(reply) => match reply.recv_timeout(STOP_REPLY_TIMEOUT) {
-                    Ok(Ok(())) => status(json, "AsstStop 已接受，等待终态…"),
-                    Ok(Err(error)) => status(json, format!("停止请求失败: {error}")),
-                    Err(_) => status(json, "核心未在 5s 内确认 AsstStop"),
+                    Ok(Ok(())) => launch::status(as_json, "AsstStop 已接受，等待终态…"),
+                    Ok(Err(error)) => launch::status(as_json, format!("停止请求失败: {error}")),
+                    Err(_) => launch::status(as_json, "核心未在 5s 内确认 AsstStop"),
                 },
-                Err(_) => status(json, "核心会话已关闭，无法发送 AsstStop"),
+                Err(_) => launch::status(as_json, "核心会话已关闭，无法发送 AsstStop"),
             }
             stop_deadline = Some(Instant::now() + STOP_TIMEOUT);
         } else if interrupted && signals_seen > 1 {
-            status(json, "再次收到 Ctrl-C，强制退出");
+            launch::status(as_json, "再次收到 Ctrl-C，强制退出");
             session.abort();
             return Ok(130);
         }
@@ -162,8 +126,8 @@ fn follow(session: &mut Session, printer: &Printer, json: bool) -> Result<u8, Ap
         if let Some(deadline) = stop_deadline
             && Instant::now() >= deadline
         {
-            status(
-                json,
+            launch::status(
+                as_json,
                 format!(
                     "核心未在 {}s 内停止，强制退出（任务可能仍在设备上运行）",
                     STOP_TIMEOUT.as_secs()
@@ -186,7 +150,7 @@ fn follow(session: &mut Session, printer: &Printer, json: bool) -> Result<u8, Ap
                 return Err(AppError::Connect(reason));
             }
             Ok(SessionEvent::Run(outcome)) => {
-                let code = report(&outcome, interrupted, json);
+                let code = report(&outcome, interrupted, as_json);
                 session.shutdown();
                 return Ok(code);
             }
@@ -202,10 +166,10 @@ fn follow(session: &mut Session, printer: &Printer, json: bool) -> Result<u8, Ap
 }
 
 /// Print the terminal state and choose the process exit code.
-fn report(outcome: &RunOutcome, interrupted: bool, json: bool) -> u8 {
+fn report(outcome: &RunOutcome, interrupted: bool, as_json: bool) -> u8 {
     match outcome {
         RunOutcome::Completed { task_ids } => {
-            if json {
+            if as_json {
                 println!(
                     "{}",
                     json!({
@@ -229,7 +193,7 @@ fn report(outcome: &RunOutcome, interrupted: bool, json: bool) -> u8 {
                 reasons.clone()
             };
 
-            if json {
+            if as_json {
                 println!(
                     "{}",
                     json!({
@@ -250,7 +214,7 @@ fn report(outcome: &RunOutcome, interrupted: bool, json: bool) -> u8 {
             if interrupted { 130 } else { 6 }
         }
         RunOutcome::Stopped { task_ids } => {
-            if json {
+            if as_json {
                 println!(
                     "{}",
                     json!({
@@ -269,7 +233,7 @@ fn report(outcome: &RunOutcome, interrupted: bool, json: bool) -> u8 {
             if interrupted { 130 } else { 6 }
         }
         RunOutcome::Disconnected { task_ids } => {
-            if json {
+            if as_json {
                 println!(
                     "{}",
                     json!({
@@ -295,15 +259,6 @@ fn ids(task_ids: &[i32]) -> String {
         .map(i32::to_string)
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// Status lines go to stderr in `--json` mode so stdout stays parseable.
-fn status(json: bool, line: impl std::fmt::Display) {
-    if json {
-        eprintln!("{line}");
-    } else {
-        println!("{line}");
-    }
 }
 
 /// The actor-level task error that is not a task failure (invalid parameters
