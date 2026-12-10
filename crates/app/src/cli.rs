@@ -1,8 +1,10 @@
-//! Command-line parsing. `runtime info`, `runtime install`, `connect` and `logs` exist today.
+//! Command-line parsing. `runtime info`, `runtime install`, `connect`, `run` and `logs` exist today.
 
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
+
+use maa::TaskSpec;
 
 use crate::config::TouchMode;
 
@@ -13,30 +15,42 @@ Usage:
   maa4linux runtime info [--json]
   maa4linux runtime install [--force] [--from <目录|tar.gz>]
   maa4linux connect [--follow [--json]] [options]
+  maa4linux run --task <spec> [--task <spec>]... [options]
   maa4linux logs [-f|--follow] [--json]
 
 Commands:
   runtime info     Show the resolved runtime directory and the MaaCore version
   runtime install  Download and verify a runtime, or take over an existing one
   connect          Connect to a device and optionally save one screenshot
+  run              Connect, append the given tasks and follow the task chain
   logs             Print or follow <data>/user/debug/asst.log
 
-Connect options:
+Run task spec:
+  StartUp
+  StartUp{client_type=\"Official\",account_name=\"doctor\"}
+  Fight{stage=\"1-7\",times=6,medicine=1,series=6}
+  Fight fields: stage, times, medicine, stone, series, client_type
+                 series is the auto-battle count (代理指挥, -1..10)
+
+Connect / run options:
   --address <serial|host:port>   Device address (alias: --serial)
   --adb-path <path>              adb executable (default: connection.adb_path)
   --config <name>                MaaCore connection config (default: General)
   --touch-mode <mode>            maatouch, minitouch or adb (default: maatouch)
   --timeout <seconds>            Connect timeout (default: 30)
-  --screencap <file>             Save one PNG frame after connecting
+  --screencap <file>             Save one PNG frame after connecting (connect only)
   --follow                       Keep printing core events after connecting
-  --json                         With --follow: one JSON event per line
+
+Run options:
+  --task <spec>                  Task to append; repeat for a task chain
+  --json                         Print events and results as one JSON object per line
 
 Log options:
   -f, --follow    Keep following the log as it grows
   --json          Print one JSON object per log line
 
 Options:
-  --json          One JSON object per line (runtime info, events, logs)
+  --json          One JSON object per line (runtime info, events, logs, run)
   --force         Reinstall even when the runtime already exists
   --from <path>   Use an existing MAA directory or a local .tar.gz package
   -h, --help      Show this help
@@ -48,6 +62,7 @@ pub enum Command {
     RuntimeInfo { json: bool },
     RuntimeInstall { force: bool, from: Option<String> },
     Connect(ConnectArgs),
+    Run(RunArgs),
     Logs(LogsArgs),
 }
 
@@ -64,6 +79,18 @@ pub struct ConnectArgs {
     pub json: bool,
 }
 
+/// `run` flags: a task chain plus the same connection overrides as `connect`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunArgs {
+    pub tasks: Vec<TaskSpec>,
+    pub address: Option<String>,
+    pub adb_path: Option<String>,
+    pub config_name: Option<String>,
+    pub touch_mode: Option<TouchMode>,
+    pub timeout: Option<Duration>,
+    pub json: bool,
+}
+
 /// `logs` flags.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LogsArgs {
@@ -74,12 +101,16 @@ pub struct LogsArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliError {
     MissingCommand,
+    MissingTask,
     UnknownCommand(String),
     UnexpectedArgument(String),
     MissingValue(String),
     InvalidValue {
         argument: String,
         expected: &'static str,
+    },
+    InvalidTaskSpec {
+        reason: String,
     },
 }
 
@@ -89,7 +120,13 @@ impl fmt::Display for CliError {
             Self::MissingCommand => {
                 write!(
                     f,
-                    "missing command; expected `runtime info`, `runtime install`, `connect` or `logs`"
+                    "missing command; expected `runtime info`, `runtime install`, `connect`, `run` or `logs`"
+                )
+            }
+            Self::MissingTask => {
+                write!(
+                    f,
+                    "missing task; pass at least one `--task StartUp` or `--task 'Fight{{stage=\"1-7\"}}'"
                 )
             }
             Self::UnknownCommand(command) => write!(f, "unknown command: {command}"),
@@ -98,6 +135,7 @@ impl fmt::Display for CliError {
             Self::InvalidValue { argument, expected } => {
                 write!(f, "invalid value for {argument}: expected {expected}")
             }
+            Self::InvalidTaskSpec { reason } => write!(f, "invalid --task: {reason}"),
         }
     }
 }
@@ -106,7 +144,10 @@ impl std::error::Error for CliError {}
 
 impl CliError {
     pub fn next_step(&self) -> &'static str {
-        "run `maa4linux --help` for usage"
+        match self {
+            Self::InvalidTaskSpec { .. } => "run `maa4linux run --help` for the task spec syntax",
+            _ => "run `maa4linux --help` for usage",
+        }
     }
 }
 
@@ -124,6 +165,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, CliError
         }
         "runtime" => parse_runtime(args),
         "connect" => parse_connect(args),
+        "run" => parse_run(args),
         "logs" => parse_logs(args),
         other => Err(CliError::UnknownCommand(other.to_owned())),
     }
@@ -235,6 +277,66 @@ fn parse_connect(args: impl Iterator<Item = String>) -> Result<Command, CliError
     }
 
     Ok(Command::Connect(connect))
+}
+
+fn parse_run(args: impl Iterator<Item = String>) -> Result<Command, CliError> {
+    let mut args = args.into_iter();
+    let mut run = RunArgs::default();
+
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--task" => {
+                let value = take_value(&mut args, &argument)?;
+                run.tasks.push(parse_task(&value)?);
+            }
+            "--address" | "--serial" => {
+                run.address = Some(take_value(&mut args, &argument)?);
+            }
+            "--adb-path" => {
+                run.adb_path = Some(take_value(&mut args, &argument)?);
+            }
+            "--config" => {
+                run.config_name = Some(take_value(&mut args, &argument)?);
+            }
+            "--touch-mode" => {
+                let value = take_value(&mut args, &argument)?;
+                run.touch_mode = Some(parse_touch_mode(&value)?);
+            }
+            "--timeout" => {
+                let value = take_value(&mut args, &argument)?;
+                let seconds = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|seconds| *seconds > 0)
+                    .ok_or(CliError::InvalidValue {
+                        argument: format!("--timeout {value}"),
+                        expected: "a positive number of seconds",
+                    })?;
+                run.timeout = Some(Duration::from_secs(seconds));
+            }
+            "--json" if !run.json => run.json = true,
+            "-h" | "--help" => return Ok(Command::Help),
+            other => {
+                if let Some(value) = other.strip_prefix("--task=") {
+                    run.tasks.push(parse_task(value)?);
+                } else {
+                    return Err(CliError::UnexpectedArgument(argument));
+                }
+            }
+        }
+    }
+
+    if run.tasks.is_empty() {
+        return Err(CliError::MissingTask);
+    }
+
+    Ok(Command::Run(run))
+}
+
+fn parse_task(value: &str) -> Result<TaskSpec, CliError> {
+    TaskSpec::parse(value).map_err(|error| CliError::InvalidTaskSpec {
+        reason: error.to_string(),
+    })
 }
 
 fn parse_logs(args: impl Iterator<Item = String>) -> Result<Command, CliError> {
@@ -490,6 +592,66 @@ mod tests {
             parse_args(&["connect", "--yaml"]),
             Err(CliError::UnexpectedArgument(_))
         ));
+    }
+
+    #[test]
+    fn run_parses_task_specs_and_connection_flags() {
+        assert_eq!(
+            parse_args(&[
+                "run",
+                "--task",
+                "StartUp",
+                "--task",
+                "Fight{stage=\"1-7\",times=6}",
+                "--address",
+                "emulator-5554",
+                "--timeout",
+                "12",
+                "--json",
+            ]),
+            Ok(Command::Run(RunArgs {
+                tasks: vec![
+                    TaskSpec::parse("StartUp").expect("startup"),
+                    TaskSpec::parse("Fight{stage=\"1-7\",times=6}").expect("fight"),
+                ],
+                address: Some("emulator-5554".to_owned()),
+                timeout: Some(Duration::from_secs(12)),
+                json: true,
+                ..RunArgs::default()
+            }))
+        );
+    }
+
+    #[test]
+    fn run_accepts_task_equals_syntax() {
+        let Command::Run(run) = parse_args(&["run", "--task=Fight{stage=\"1-7\"}"]).expect("valid")
+        else {
+            panic!("expected run");
+        };
+        assert_eq!(run.tasks.len(), 1);
+    }
+
+    #[test]
+    fn run_rejects_invalid_task_specs_with_exit_code_two() {
+        for spec in [
+            "Recruit",
+            "Fight{stage=\"\",times=6}",
+            "Fight{stage=\"1-7\",times=0}",
+            "Fight{stage=\"1-7\",medicine=1,stone=1}",
+        ] {
+            let error = parse_args(&["run", "--task", spec]).expect_err("must fail");
+            assert!(
+                matches!(error, CliError::InvalidTaskSpec { .. }),
+                "{spec}: {error:?}"
+            );
+            assert!(error.next_step().contains("run --help"), "{error}");
+        }
+    }
+
+    #[test]
+    fn run_requires_at_least_one_task() {
+        assert_eq!(parse_args(&["run"]), Err(CliError::MissingTask));
+        assert_eq!(parse_args(&["run", "--json"]), Err(CliError::MissingTask));
     }
 
     #[test]

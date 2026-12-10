@@ -28,23 +28,7 @@ pub fn run(args: ConnectArgs) -> Result<(), AppError> {
     })?;
     let layout = RuntimeLayout::resolve(&config, &env)?;
 
-    let lib_path = layout
-        .core_lib()
-        .ok_or_else(|| RuntimeError::MissingLibrary {
-            root: layout.runtime_root.clone(),
-            looked_for: join_paths(&layout),
-        })?;
-    let resource_root = layout
-        .resource_root()
-        .ok_or_else(|| RuntimeError::MissingResource {
-            root: layout.runtime_root.clone(),
-        })?;
-    let resource_parent = resource_root
-        .parent()
-        .unwrap_or(&layout.runtime_root)
-        .to_path_buf();
-
-    let connection = config.connection;
+    let connection = config.connection.clone();
     let request = ConnectRequest {
         adb_path: args.adb_path.unwrap_or(connection.adb_path),
         address: args.address.unwrap_or(connection.address),
@@ -53,11 +37,7 @@ pub fn run(args: ConnectArgs) -> Result<(), AppError> {
     };
     let timeout = args.timeout.unwrap_or(connection.timeout);
 
-    let mut session = Session::spawn(Box::new(RealCoreFactory::new(CoreConfig {
-        lib_path,
-        resource_parent,
-        user_dir: layout.user_dir(),
-    })));
+    let mut session = spawn_session(&config, &layout)?;
 
     let follow = args.follow;
     let printer = Printer::new(args.json);
@@ -105,7 +85,32 @@ pub fn run(args: ConnectArgs) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Status lines go to stderr while following so stdout carries only events.
+/// Open the core actor for the resolved runtime layout.
+pub(crate) fn spawn_session(config: &Config, layout: &RuntimeLayout) -> Result<Session, AppError> {
+    let _ = config;
+    let lib_path = layout
+        .core_lib()
+        .ok_or_else(|| RuntimeError::MissingLibrary {
+            root: layout.runtime_root.clone(),
+            looked_for: join_paths(layout),
+        })?;
+    let resource_root = layout
+        .resource_root()
+        .ok_or_else(|| RuntimeError::MissingResource {
+            root: layout.runtime_root.clone(),
+        })?;
+    let resource_parent = resource_root
+        .parent()
+        .unwrap_or(&layout.runtime_root)
+        .to_path_buf();
+
+    Ok(Session::spawn(Box::new(RealCoreFactory::new(CoreConfig {
+        lib_path,
+        resource_parent,
+        user_dir: layout.user_dir(),
+    }))))
+}
+
 fn status(follow: bool, line: impl std::fmt::Display) {
     if follow {
         eprintln!("{line}");
@@ -114,7 +119,7 @@ fn status(follow: bool, line: impl std::fmt::Display) {
     }
 }
 
-fn wait_for_ready(session: &Session) -> Result<String, AppError> {
+pub(crate) fn wait_for_ready(session: &Session) -> Result<String, AppError> {
     loop {
         match session.events().recv() {
             Ok(SessionEvent::Ready { version }) => return Ok(version),
@@ -129,7 +134,7 @@ fn wait_for_ready(session: &Session) -> Result<String, AppError> {
     }
 }
 
-fn wait_for_connection(
+pub(crate) fn wait_for_connection(
     session: &Session,
     printer: Option<&Printer>,
 ) -> Result<maa::DeviceInfo, AppError> {

@@ -64,6 +64,23 @@ impl EventKind {
         }
     }
 
+    /// MaaCore message id mapped to the action it represents.
+    fn action_name(msg_id: i32) -> Option<&'static str> {
+        match msg_id {
+            10000 => Some("TaskChainError"),
+            10001 => Some("TaskChainStart"),
+            10002 => Some("TaskChainCompleted"),
+            10003 => Some("TaskChainExtraInfo"),
+            10004 => Some("TaskChainStopped"),
+            20000 => Some("SubTaskError"),
+            20001 => Some("SubTaskStart"),
+            20002 => Some("SubTaskCompleted"),
+            20003 => Some("SubTaskExtraInfo"),
+            20004 => Some("SubTaskStopped"),
+            _ => None,
+        }
+    }
+
     /// Whether the queue may drop this kind under backpressure.
     const fn is_droppable(self) -> bool {
         matches!(self, Self::SubTask)
@@ -145,6 +162,13 @@ impl CoreEvent {
 
         object.insert("msg_id".to_owned(), json!(self.msg_id));
         object.insert("details".to_owned(), self.details.clone());
+        // `taskchain`/`subtask`/`taskid` live at the top level in MaaCore's
+        // payload; surface them so `--json` consumers do not need `raw`.
+        for key in ["taskchain", "subtask", "taskid"] {
+            if let Some(value) = self.raw.get(key) {
+                object.insert(key.to_owned(), value.clone());
+            }
+        }
         if !self.why.is_empty() {
             object.insert("why".to_owned(), json!(self.why));
         }
@@ -172,11 +196,32 @@ impl CoreEvent {
         }
 
         let what = if self.what.is_empty() {
-            "(no what)"
+            // MaaCore sends no `what` for task-chain and sub-task messages;
+            // the payload names the chain and the resource task instead.
+            match self.kind {
+                EventKind::TaskChain => self
+                    .raw
+                    .get("taskchain")
+                    .and_then(Value::as_str)
+                    .unwrap_or("(unknown task)"),
+                EventKind::SubTask => self
+                    .details
+                    .get("task")
+                    .and_then(Value::as_str)
+                    .or_else(|| self.raw.get("subtask").and_then(Value::as_str))
+                    .unwrap_or("(unknown subtask)"),
+                _ => "(no what)",
+            }
         } else {
             self.what.as_str()
         };
         let mut line = format!("[{}] {what}", self.kind);
+
+        if self.what.is_empty()
+            && let Some(action) = EventKind::action_name(self.msg_id)
+        {
+            line.push_str(&format!(" ({action})"));
+        }
 
         if !self.why.is_empty() {
             line.push_str(&format!(" ({})", self.why));
@@ -439,6 +484,23 @@ mod tests {
             CoreEvent::from_message(30000, "{}").kind,
             EventKind::Unknown
         );
+    }
+
+    #[test]
+    fn chain_and_subtask_messages_name_the_payload_target() {
+        let chain = CoreEvent::from_message(10000, r#"{"taskchain":"Fight","taskid":1}"#);
+        assert_eq!(chain.human_line(), "[TaskChain] Fight (TaskChainError)");
+        let json: Value = serde_json::from_str(&chain.json_line()).expect("valid JSON line");
+        assert_eq!(json["taskchain"], "Fight");
+        assert_eq!(json["taskid"], 1);
+
+        let subtask = CoreEvent::from_message(
+            20001,
+            r#"{"taskchain":"Fight","subtask":"ProcessTask","details":{"task":"StageBegin"}}"#,
+        );
+        assert_eq!(subtask.human_line(), "[SubTask] StageBegin (SubTaskStart)");
+        let json: Value = serde_json::from_str(&subtask.json_line()).expect("valid JSON line");
+        assert_eq!(json["subtask"], "ProcessTask");
     }
 
     #[test]

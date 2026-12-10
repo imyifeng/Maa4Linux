@@ -81,6 +81,44 @@ impl Assistant {
         unsafe { binding::AsstConnected(self.handle) != 0 }
     }
 
+    /// Queue one task and return its id; `0` means the core rejected it.
+    pub(crate) fn append_task(&self, task_type: &str, params: &str) -> Result<i32, String> {
+        let task_type_c = CString::new(task_type).map_err(|_| "task type contains a NUL byte")?;
+        let params_c = CString::new(params).map_err(|_| "task params contain a NUL byte")?;
+
+        // SAFETY: the handle is alive and both strings outlive the call.
+        let task_id = unsafe {
+            binding::AsstAppendTask(self.handle, task_type_c.as_ptr(), params_c.as_ptr())
+        };
+        if task_id <= 0 {
+            Err(format!(
+                "AsstAppendTask({task_type}, {params}) returned {task_id}"
+            ))
+        } else {
+            Ok(task_id)
+        }
+    }
+
+    pub(crate) fn start(&self) -> Result<(), String> {
+        // SAFETY: the handle is alive.
+        let ok = unsafe { binding::AsstStart(self.handle) };
+        if ok == 1 {
+            Ok(())
+        } else {
+            Err(format!("AsstStart returned {ok}"))
+        }
+    }
+
+    pub(crate) fn stop(&self) -> Result<(), String> {
+        // SAFETY: the handle is alive.
+        let ok = unsafe { binding::AsstStop(self.handle) };
+        if ok == 1 {
+            Ok(())
+        } else {
+            Err(format!("AsstStop returned {ok}"))
+        }
+    }
+
     /// Latest screenshot as PNG, or `None` when the cache is still empty.
     pub(crate) fn image(&self) -> Result<Option<Vec<u8>>, String> {
         let mut size = 4 * 1024 * 1024;

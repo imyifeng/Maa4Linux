@@ -4,6 +4,7 @@ mod connect;
 mod events;
 mod logs;
 mod paths;
+mod run;
 mod runtime;
 
 use std::env;
@@ -19,7 +20,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
 
     match run(args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("error: {error}");
             if let Some(next_step) = error.next_step() {
@@ -30,11 +31,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Vec<String>) -> Result<(), AppError> {
+fn run(args: Vec<String>) -> Result<u8, AppError> {
     match cli::parse(args)? {
         cli::Command::Help => {
             print!("{}", cli::USAGE);
-            Ok(())
+            Ok(0)
         }
         cli::Command::RuntimeInfo { json } => {
             let env = Env::from_process();
@@ -51,7 +52,7 @@ fn run(args: Vec<String>) -> Result<(), AppError> {
             } else {
                 print!("{}", runtime::human(&report));
             }
-            Ok(())
+            Ok(0)
         }
         cli::Command::RuntimeInstall { force, from } => {
             let env = Env::from_process();
@@ -79,10 +80,17 @@ fn run(args: Vec<String>) -> Result<(), AppError> {
             };
             let outcome = installer.install(&layout, &options, release_api)?;
             print!("{}", install::message(&outcome));
-            Ok(())
+            Ok(0)
         }
-        cli::Command::Connect(args) => connect::run(args),
-        cli::Command::Logs(args) => logs::run(args),
+        cli::Command::Connect(args) => {
+            connect::run(args)?;
+            Ok(0)
+        }
+        cli::Command::Run(args) => run::run(args),
+        cli::Command::Logs(args) => {
+            logs::run(args)?;
+            Ok(0)
+        }
     }
 }
 
@@ -112,6 +120,12 @@ enum AppError {
 
     #[error("core initialization failed: {0}")]
     Init(String),
+
+    #[error("invalid task parameters: {reason}")]
+    InvalidTask { reason: String },
+
+    #[error("任务失败: {detail}")]
+    TaskFailed { detail: String },
 
     #[error("captured data is not a valid PNG")]
     InvalidScreenshot,
@@ -143,13 +157,14 @@ enum AppError {
 impl AppError {
     fn exit_code(&self) -> u8 {
         match self {
-            Self::Cli(_) | Self::Paths(_) | Self::Config { .. } => 2,
+            Self::Cli(_) | Self::Paths(_) | Self::Config { .. } | Self::InvalidTask { .. } => 2,
             Self::Runtime(_) | Self::Init(_) | Self::Log { .. } | Self::LogMissing { .. } => 3,
             Self::Install(error) => error.exit_code(),
             Self::Connect(_)
             | Self::Capture(_)
             | Self::InvalidScreenshot
             | Self::Screenshot { .. } => 5,
+            Self::TaskFailed { .. } => 6,
             Self::Events(_) => 2,
         }
     }
@@ -169,6 +184,12 @@ impl AppError {
                 Some("check that the device is still connected and retry".to_owned())
             }
             Self::Init(_) => Some("run `maa4linux runtime info` to check the runtime".to_owned()),
+            Self::InvalidTask { .. } => {
+                Some("run `maa4linux run --help` for the task spec syntax".to_owned())
+            }
+            Self::TaskFailed { .. } => {
+                Some("see the MaaCore log under <data>/user/debug/asst.log, then retry".to_owned())
+            }
             Self::InvalidScreenshot => {
                 Some("retry; if it persists, check the MaaCore log".to_owned())
             }
