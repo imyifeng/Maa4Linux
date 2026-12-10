@@ -11,11 +11,11 @@ use crate::signals;
 const TICK: Duration = Duration::from_millis(100);
 
 /// Renders events as human lines or one JSON object per line.
-pub struct Printer {
+pub struct EventPrinter {
     json: bool,
 }
 
-impl Printer {
+impl EventPrinter {
     pub fn new(json: bool) -> Self {
         Self { json }
     }
@@ -37,7 +37,7 @@ impl Printer {
 /// Print core events until the session closes or a stop is requested.
 ///
 /// A closed pipe (`maa4linux connect --follow | head`) is a normal stop.
-pub fn follow_events(session: &Session, printer: &Printer) -> io::Result<FollowOutcome> {
+pub fn follow_events(session: &Session, printer: &EventPrinter) -> io::Result<FollowOutcome> {
     loop {
         if signals::interrupted() {
             return Ok(FollowOutcome::Interrupted);

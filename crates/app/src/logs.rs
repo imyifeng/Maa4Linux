@@ -30,41 +30,43 @@ pub fn run(args: LogsArgs) -> Result<(), AppError> {
         return Err(AppError::LogMissing { path });
     }
 
-    let mut tailer = if args.follow {
-        Tailer::with_state(path.clone(), follow_state_path(&data_root))
-    } else {
-        Tailer::new(path.clone())
-    };
-    let printer = Printer { json: args.json };
-
-    if !args.follow {
-        let lines = tailer.poll(true).map_err(|source| AppError::Log {
-            path: path.clone(),
-            source,
-        })?;
-        return printer.print_all(&lines).map_err(|source| AppError::Log {
-            path: path.clone(),
-            source,
-        });
+    let printer = LogPrinter { json: args.json };
+    if args.follow {
+        let tailer = Tailer::with_state(path.clone(), follow_state_path(&data_root));
+        return follow_log(tailer, printer, &path);
     }
 
+    let mut tailer = Tailer::new(path.clone());
+    let lines = tailer.poll(true).map_err(|source| AppError::Log {
+        path: path.clone(),
+        source,
+    })?;
+    printer
+        .print_all(&lines)
+        .map_err(|source| AppError::Log { path, source })
+}
+
+fn follow_log(mut tailer: Tailer, printer: LogPrinter, path: &Path) -> Result<(), AppError> {
     loop {
         let lines = tailer.poll(false).map_err(|source| AppError::Log {
-            path: path.clone(),
+            path: path.to_path_buf(),
             source,
         })?;
         if let Err(source) = printer.print_all(&lines) {
-            return Err(AppError::Log { path, source });
+            return Err(AppError::Log {
+                path: path.to_path_buf(),
+                source,
+            });
         }
         thread::sleep(POLL_INTERVAL);
     }
 }
 
-struct Printer {
+struct LogPrinter {
     json: bool,
 }
 
-impl Printer {
+impl LogPrinter {
     fn print_all(&self, lines: &[String]) -> io::Result<()> {
         if lines.is_empty() {
             return Ok(());

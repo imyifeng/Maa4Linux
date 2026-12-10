@@ -9,7 +9,7 @@ use maa::{CaptureError, Session};
 use crate::AppError;
 use crate::cli::ConnectArgs;
 use crate::config::Config;
-use crate::events::{self, FollowOutcome, Printer};
+use crate::events::{self, EventPrinter, FollowOutcome};
 use crate::launch::{self, Started};
 use crate::paths::{Env, RuntimeLayout};
 use crate::signals;
@@ -34,7 +34,7 @@ pub fn run(args: ConnectArgs) -> Result<u8, AppError> {
     let (request, timeout) = launch::Overrides::from(&args).resolve(&config.connection);
 
     let follow = args.follow;
-    let printer = Printer::new(args.json);
+    let printer = EventPrinter::new(args.json);
     let Started { mut session, .. } = launch::start(
         &config,
         &layout,
@@ -60,7 +60,7 @@ pub fn run(args: ConnectArgs) -> Result<u8, AppError> {
     Ok(0)
 }
 
-fn save_screenshot(session: &Session, path: &PathBuf, follow: bool) -> Result<(), AppError> {
+fn save_screenshot(session: &Session, path: &PathBuf, as_json: bool) -> Result<(), AppError> {
     let reply = session.capture().map_err(|_| {
         AppError::Capture(CaptureError::Core {
             reason: "the core actor stopped".to_owned(),
@@ -96,7 +96,7 @@ fn save_screenshot(session: &Session, path: &PathBuf, follow: bool) -> Result<()
     })?;
 
     launch::status(
-        follow,
+        as_json,
         format!(
             "screenshot: {} ({width}x{height}, {} bytes)",
             path.display(),

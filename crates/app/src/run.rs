@@ -16,7 +16,7 @@ use serde_json::json;
 use crate::AppError;
 use crate::cli::RunArgs;
 use crate::config::Config;
-use crate::events::Printer;
+use crate::events::EventPrinter;
 use crate::launch::{self, Started};
 use crate::paths::{Env, RuntimeLayout};
 use crate::signals;
@@ -66,7 +66,7 @@ pub fn run(args: RunArgs) -> Result<u8, AppError> {
     let (request, timeout) = launch::Overrides::from(&args).resolve(&config.connection);
 
     let as_json = args.json;
-    let printer = Printer::new(as_json);
+    let printer = EventPrinter::new(as_json);
     let Started { mut session, .. } =
         launch::start(&config, &layout, &request, timeout, None, as_json)?;
 
@@ -95,10 +95,14 @@ pub fn run(args: RunArgs) -> Result<u8, AppError> {
         data_root: layout.data_root.clone(),
     };
 
-    follow(&mut session, &printer, as_json)
+    follow_run(&mut session, &printer, as_json)
 }
 
-fn follow(session: &mut Session, printer: &Printer, as_json: bool) -> Result<u8, AppError> {
+fn follow_run(
+    session: &mut Session,
+    printer: &EventPrinter,
+    as_json: bool,
+) -> Result<u8, AppError> {
     let mut interrupted = false;
     let mut stop_deadline: Option<Instant> = None;
 

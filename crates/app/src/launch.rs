@@ -15,7 +15,7 @@ use maa::{
 use crate::AppError;
 use crate::cli::{ConnectArgs, RunArgs};
 use crate::config::{Config, ConnectionConfig};
-use crate::events::Printer;
+use crate::events::EventPrinter;
 use crate::paths::RuntimeLayout;
 use crate::runtime::RuntimeError;
 use crate::signals;
@@ -82,7 +82,7 @@ pub(crate) fn start(
     layout: &RuntimeLayout,
     request: &ConnectRequest,
     timeout: Duration,
-    printer: Option<&Printer>,
+    printer: Option<&EventPrinter>,
     as_json: bool,
 ) -> Result<Started, AppError> {
     let session = spawn_session(config, layout)?;
@@ -193,7 +193,7 @@ fn wait_for_ready(session: &Session) -> Result<String, AppError> {
 
 fn wait_for_connection(
     session: &Session,
-    printer: Option<&Printer>,
+    printer: Option<&EventPrinter>,
 ) -> Result<DeviceInfo, AppError> {
     loop {
         match session.events().recv_timeout(TICK) {
