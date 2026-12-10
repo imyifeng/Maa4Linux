@@ -727,23 +727,37 @@ pub struct ArchiveInfo {
 }
 
 /// Walk the gzip stream and the tar structure without trusting either.
-fn verify_archive(path: &Path) -> Result<ArchiveInfo, InstallError> {
+///
+/// Both verification and extraction go through this one traversal: it rejects
+/// escaping paths and unsupported entry types before any byte is written, and
+/// drains each entry so gzip verifies its CRC (surfacing truncated archives).
+fn walk_archive<F>(
+    path: &Path,
+    preserve_permissions: bool,
+    mut visit: F,
+) -> Result<(), InstallError>
+where
+    F: FnMut(
+        &mut tar::Entry<'_, GzDecoder<File>>,
+        &Path,
+        tar::EntryType,
+    ) -> Result<(), InstallError>,
+{
     let file = File::open(path).map_err(|source| InstallError::Io {
         action: "读取运行时包",
         path: path.to_path_buf(),
         source,
     })?;
     let mut archive = Archive::new(GzDecoder::new(file));
+    archive.set_preserve_permissions(preserve_permissions);
     let entries = archive.entries().map_err(|error| corrupt(path, error))?;
-
-    let mut uncompressed_bytes = 0u64;
-    let mut has_library = false;
-    let mut has_tasks = false;
 
     for entry in entries {
         let mut entry = entry.map_err(|error| corrupt(path, error))?;
-        let entry_path = entry.path().map_err(|error| corrupt(path, error))?;
-        let kind = entry.header().entry_type();
+        let entry_path = entry
+            .path()
+            .map_err(|error| corrupt(path, error))?
+            .to_path_buf();
         let normalized = normalize_entry(&entry_path).ok_or_else(|| InstallError::UnsafeEntry {
             path: path.to_path_buf(),
             entry: entry_path.display().to_string(),
@@ -756,6 +770,27 @@ fn verify_archive(path: &Path) -> Result<ArchiveInfo, InstallError> {
             continue;
         }
 
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_dir() || kind.is_symlink() || kind.is_hard_link()) {
+            return Err(InstallError::UnsafeEntry {
+                path: path.to_path_buf(),
+                entry: entry_path.display().to_string(),
+            });
+        }
+
+        visit(&mut entry, &normalized, kind)?;
+        io::copy(&mut entry, &mut io::sink()).map_err(|error| corrupt(path, error))?;
+    }
+
+    Ok(())
+}
+
+fn verify_archive(path: &Path) -> Result<ArchiveInfo, InstallError> {
+    let mut uncompressed_bytes = 0u64;
+    let mut has_library = false;
+    let mut has_tasks = false;
+
+    walk_archive(path, false, |entry, normalized, kind| {
         if kind.is_file() {
             uncompressed_bytes = uncompressed_bytes
                 .checked_add(entry.size())
@@ -770,11 +805,8 @@ fn verify_archive(path: &Path) -> Result<ArchiveInfo, InstallError> {
         if normalized == Path::new("resource/tasks") || normalized.starts_with("resource/tasks") {
             has_tasks = true;
         }
-
-        // Draining every entry makes gzip verify its CRC and surfaces
-        // truncated archives here, before anything is extracted.
-        io::copy(&mut entry, &mut io::sink()).map_err(|error| corrupt(path, error))?;
-    }
+        Ok(())
+    })?;
 
     if !has_library {
         return Err(InstallError::MissingContents {
@@ -802,53 +834,22 @@ fn extract_archive(archive: &Path, parent: &Path) -> Result<tempfile::TempDir, I
             source,
         })?;
 
-    let file = File::open(archive).map_err(|source| InstallError::Io {
-        action: "读取运行时包",
-        path: archive.to_path_buf(),
-        source,
-    })?;
-    let mut tar = Archive::new(GzDecoder::new(file));
-    tar.set_preserve_permissions(true);
-
-    let entries = tar.entries().map_err(|error| corrupt(archive, error))?;
-    for entry in entries {
-        let mut entry = entry.map_err(|error| corrupt(archive, error))?;
-        let entry_path = entry
-            .path()
-            .map_err(|error| corrupt(archive, error))?
-            .to_path_buf();
-        let normalized = normalize_entry(&entry_path).ok_or_else(|| InstallError::UnsafeEntry {
-            path: archive.to_path_buf(),
-            entry: entry_path.display().to_string(),
-        })?;
-
-        // The `./` archive-root entry has nothing to extract.
-        if normalized.as_os_str().is_empty() {
-            continue;
-        }
-
-        let kind = entry.header().entry_type();
-        if !(kind.is_file() || kind.is_dir() || kind.is_symlink() || kind.is_hard_link()) {
-            return Err(InstallError::UnsafeEntry {
-                path: archive.to_path_buf(),
-                entry: entry_path.display().to_string(),
-            });
-        }
-
+    walk_archive(archive, true, |entry, normalized, _| {
         let unpacked = entry
             .unpack_in(temporary.path())
             .map_err(|source| InstallError::Io {
                 action: "解压运行时",
-                path: temporary.path().join(&normalized),
+                path: temporary.path().join(normalized),
                 source,
             })?;
         if !unpacked {
             return Err(InstallError::UnsafeEntry {
                 path: archive.to_path_buf(),
-                entry: entry_path.display().to_string(),
+                entry: normalized.display().to_string(),
             });
         }
-    }
+        Ok(())
+    })?;
 
     Ok(temporary)
 }
