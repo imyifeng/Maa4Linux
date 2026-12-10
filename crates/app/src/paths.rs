@@ -25,6 +25,8 @@ pub struct Env {
     pub home: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
     pub runtime_root: Option<PathBuf>,
+    /// Overrides the release index used by `runtime install` (tests, mirrors).
+    pub release_api: Option<String>,
 }
 
 impl Env {
@@ -42,6 +44,9 @@ impl Env {
             home: std::env::var_os("HOME").map(PathBuf::from),
             data_dir: std::env::var_os("MAA4LINUX_DATA_DIR").map(PathBuf::from),
             runtime_root: std::env::var_os("MAA4LINUX_RUNTIME_ROOT").map(PathBuf::from),
+            release_api: std::env::var("MAA4LINUX_RELEASE_API")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
         }
     }
 
@@ -117,9 +122,7 @@ impl RuntimeLayout {
         self.data_root.join("user")
     }
 
-    /// Directory for `.part` downloads.
-    // Consumed by `runtime install` in the next slice.
-    #[allow(dead_code)]
+    /// Directory for `.part` downloads and the verified package cache.
     pub fn downloads_dir(&self) -> PathBuf {
         self.data_root.join("downloads")
     }
@@ -128,31 +131,22 @@ impl RuntimeLayout {
     /// creates), then the flat `<runtime>/libMaaCore.so` used by the
     /// official Linux package.
     pub fn core_lib_candidates(&self) -> Vec<PathBuf> {
-        vec![
-            self.runtime_root.join("lib").join(CORE_LIB_NAME),
-            self.runtime_root.join(CORE_LIB_NAME),
-        ]
+        core_lib_candidates_in(&self.runtime_root)
     }
 
     pub fn core_lib(&self) -> Option<PathBuf> {
-        self.core_lib_candidates()
-            .into_iter()
-            .find(|candidate| candidate.is_file())
+        core_lib_in(&self.runtime_root)
     }
 
     /// `<runtime>/resource` first, then a distro-style
     /// `<runtime>/share/maa/resource`.
+    #[allow(dead_code)]
     pub fn resource_candidates(&self) -> Vec<PathBuf> {
-        vec![
-            self.runtime_root.join("resource"),
-            self.runtime_root.join("share").join("maa").join("resource"),
-        ]
+        resource_candidates_in(&self.runtime_root)
     }
 
     pub fn resource_root(&self) -> Option<PathBuf> {
-        self.resource_candidates()
-            .into_iter()
-            .find(|candidate| candidate.join("tasks").is_dir())
+        resource_root_in(&self.runtime_root)
     }
 
     /// `.installed.json` written by `runtime install`.
@@ -171,6 +165,36 @@ pub enum PathError {
         #[source]
         source: std::io::Error,
     },
+}
+
+/// Candidate library paths under any runtime root.
+pub fn core_lib_candidates_in(root: &Path) -> Vec<PathBuf> {
+    vec![
+        root.join("lib").join(CORE_LIB_NAME),
+        root.join(CORE_LIB_NAME),
+    ]
+}
+
+/// The core library inside `root`, if present.
+pub fn core_lib_in(root: &Path) -> Option<PathBuf> {
+    core_lib_candidates_in(root)
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+}
+
+/// Candidate resource directories under any runtime root.
+pub fn resource_candidates_in(root: &Path) -> Vec<PathBuf> {
+    vec![
+        root.join("resource"),
+        root.join("share").join("maa").join("resource"),
+    ]
+}
+
+/// The resource directory inside `root`, if it has a `tasks/` directory.
+pub fn resource_root_in(root: &Path) -> Option<PathBuf> {
+    resource_candidates_in(root)
+        .into_iter()
+        .find(|candidate| candidate.join("tasks").is_dir())
 }
 
 fn absolute(path: &Path) -> Result<PathBuf, PathError> {
@@ -225,6 +249,7 @@ mod tests {
             home: Some(base.join("home")),
             data_dir: None,
             runtime_root: None,
+            release_api: None,
         }
     }
 
