@@ -65,23 +65,8 @@ pub fn run(args: RunArgs) -> Result<u8, AppError> {
     let layout = RuntimeLayout::resolve(&config, &env)?;
     let (request, timeout) = launch::Overrides::from(&args).resolve(&config.connection);
 
-    let as_json = args.json;
-    let printer = EventPrinter::new(as_json);
-    let Started { mut session, .. } =
-        launch::start(&config, &layout, &request, timeout, None, as_json)?;
-
-    let reply = session.run(args.tasks).map_err(|_| AppError::TaskFailed {
-        detail: "the core actor stopped before the tasks started".to_owned(),
-    })?;
-    let started = reply.recv().map_err(|_| AppError::TaskFailed {
-        detail: "the core actor stopped before acknowledging the tasks".to_owned(),
-    })?;
-    let started = match started {
-        Ok(started) => started,
-        Err(error) => return Err(map_task_error(error)),
-    };
-    launch::status(as_json, format!("tasks:      {:?}", started.task_ids));
-
+    // Publish the pid before connecting so `maa4linux stop` also reaches a
+    // `run` that is still waiting for the device.
     let run_state = state::RunState::current(request.address.clone());
     if let Some(run_state) = run_state {
         state::write_run_state(&layout.data_root, &run_state).map_err(|source| {
@@ -94,6 +79,35 @@ pub fn run(args: RunArgs) -> Result<u8, AppError> {
     let _run_pid = RunPidGuard {
         data_root: layout.data_root.clone(),
     };
+
+    let as_json = args.json;
+    let printer = EventPrinter::new(as_json);
+    let Started { mut session, .. } =
+        launch::start(&config, &layout, &request, timeout, None, as_json)?;
+
+    let reply = session.run(args.tasks).map_err(|_| AppError::TaskFailed {
+        detail: "the core actor stopped before the tasks started".to_owned(),
+    })?;
+    let started = loop {
+        match reply.recv_timeout(TICK) {
+            Ok(started) => break started,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) if signals::interrupted() => {
+                session.shutdown();
+                return Err(AppError::Interrupted);
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                return Err(AppError::TaskFailed {
+                    detail: "the core actor stopped before acknowledging the tasks".to_owned(),
+                });
+            }
+        }
+    };
+    let started = match started {
+        Ok(started) => started,
+        Err(error) => return Err(map_task_error(error)),
+    };
+    launch::status(as_json, format!("tasks:      {:?}", started.task_ids));
 
     follow_run(&mut session, &printer, as_json)
 }
