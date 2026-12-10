@@ -9,8 +9,41 @@ use std::ffi::CStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+mod assistant;
+pub mod session;
+
+pub use session::{
+    CaptureError, ConnectFailure, ConnectRequest, ConnectState, CoreApi, CoreConfig, CoreFactory,
+    DeviceInfo, RealCoreFactory, Session, SessionEvent,
+};
+
 /// Name of the MaaCore shared library on Linux.
 pub const CORE_LIB_NAME: &str = "libMaaCore.so";
+
+/// Touch backend passed to `AsstSetInstanceOption`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TouchMode {
+    #[default]
+    Maatouch,
+    Minitouch,
+    Adb,
+}
+
+impl TouchMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Maatouch => "maatouch",
+            Self::Minitouch => "minitouch",
+            Self::Adb => "adb",
+        }
+    }
+}
+
+impl fmt::Display for TouchMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// A loaded MaaCore instance.
 ///

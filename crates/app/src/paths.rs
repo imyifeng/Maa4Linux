@@ -116,8 +116,6 @@ impl RuntimeLayout {
     }
 
     /// Directory passed to `AsstSetUserDir`.
-    // Consumed by the connect/run commands in the next slices.
-    #[allow(dead_code)]
     pub fn user_dir(&self) -> PathBuf {
         self.data_root.join("user")
     }

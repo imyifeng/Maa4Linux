@@ -1,5 +1,6 @@
 mod cli;
 mod config;
+mod connect;
 mod paths;
 mod runtime;
 
@@ -78,6 +79,7 @@ fn run(args: Vec<String>) -> Result<(), AppError> {
             print!("{}", install::message(&outcome));
             Ok(())
         }
+        cli::Command::Connect(args) => connect::run(args),
     }
 }
 
@@ -100,6 +102,25 @@ enum AppError {
     Runtime(#[from] RuntimeError),
 
     #[error("{0}")]
+    Connect(#[from] maa::ConnectFailure),
+
+    #[error("{0}")]
+    Capture(#[from] maa::CaptureError),
+
+    #[error("core initialization failed: {0}")]
+    Init(String),
+
+    #[error("captured data is not a valid PNG")]
+    InvalidScreenshot,
+
+    #[error("cannot write screenshot to {}: {source}", path.display())]
+    Screenshot {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("{0}")]
     Install(#[from] InstallError),
 }
 
@@ -107,8 +128,12 @@ impl AppError {
     fn exit_code(&self) -> u8 {
         match self {
             Self::Cli(_) | Self::Paths(_) | Self::Config { .. } => 2,
-            Self::Runtime(_) => 3,
+            Self::Runtime(_) | Self::Init(_) => 3,
             Self::Install(error) => error.exit_code(),
+            Self::Connect(_)
+            | Self::Capture(_)
+            | Self::InvalidScreenshot
+            | Self::Screenshot { .. } => 5,
         }
     }
 
@@ -122,6 +147,15 @@ impl AppError {
                 Some("fix the field named above, or delete the file to use defaults".to_owned())
             }
             Self::Runtime(error) => Some(error.next_step().to_owned()),
+            Self::Connect(error) => Some(error.next_step().to_owned()),
+            Self::Capture(_) => {
+                Some("check that the device is still connected and retry".to_owned())
+            }
+            Self::Init(_) => Some("run `maa4linux runtime info` to check the runtime".to_owned()),
+            Self::InvalidScreenshot => {
+                Some("retry; if it persists, check the MaaCore log".to_owned())
+            }
+            Self::Screenshot { .. } => Some("choose a writable path and retry".to_owned()),
             Self::Install(error) => Some(error.next_step()),
         }
     }
