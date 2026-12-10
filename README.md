@@ -10,6 +10,10 @@
 
 调研阶段（research）。
 
+## 进度
+
+移植进度见 [ROADMAP.md](ROADMAP.md)（带复选框，完成一项勾一项）。
+
 ## 文档
 
 - [调研总览（结论 / 路线 / MVP / 风险）](docs/research/00-summary.md)
