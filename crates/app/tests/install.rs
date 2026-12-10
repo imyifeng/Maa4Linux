@@ -589,3 +589,45 @@ fn from_a_local_archive_installs_without_network_access() {
         "{metadata}"
     );
 }
+
+/// Real dlopen against an unpacked official package.
+///
+/// Run with:
+/// `MAA4LINUX_TEST_RUNTIME=/path/to/maa cargo test -p maa4linux --test install -- --ignored`
+#[test]
+#[ignore = "requires MAA4LINUX_TEST_RUNTIME pointing at an unpacked MAA Linux package"]
+fn real_directory_takeover_probes_the_version_and_reuses_it_when_skipping() {
+    let real = std::env::var_os("MAA4LINUX_TEST_RUNTIME")
+        .expect("set MAA4LINUX_TEST_RUNTIME to an unpacked MAA Linux package");
+    let real = std::path::PathBuf::from(real);
+
+    let env = TestEnv::new();
+    let source = env.root().join("existing-maa");
+    fs::create_dir_all(&source).expect("source dir");
+    for entry in fs::read_dir(&real).expect("read real runtime") {
+        let entry = entry.expect("dir entry");
+        std::os::unix::fs::symlink(entry.path(), source.join(entry.file_name()))
+            .expect("link runtime entry");
+    }
+
+    let output = run(env
+        .command()
+        .args(["runtime", "install", "--from"])
+        .arg(&source));
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+
+    let metadata = metadata(&env);
+    let version = metadata["version"].as_str().expect("version");
+    assert!(version.starts_with('v'), "version: {version}");
+
+    let second = run(env
+        .command()
+        .args(["runtime", "install", "--from"])
+        .arg(&source));
+    assert!(second.status.success(), "stderr: {}", stderr(&second));
+    assert!(
+        stdout(&second).contains(&format!("已存在 {version}，跳过")),
+        "{}",
+        stdout(&second)
+    );
+}

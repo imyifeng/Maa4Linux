@@ -68,9 +68,11 @@ fn run(args: Vec<String>) -> Result<(), AppError> {
                 .unwrap_or(install::DEFAULT_RELEASE_API);
 
             let fetcher = install::HttpFetcher::new();
+            let loader = RealCoreLoader;
             let installer = install::Installer {
                 fetcher: &fetcher,
                 disk: &install::SystemDisk,
+                loader: &loader,
             };
             let outcome = installer.install(&layout, &options, release_api)?;
             print!("{}", install::message(&outcome));

@@ -17,6 +17,8 @@ use tar::Archive;
 
 use crate::paths::{RuntimeLayout, core_lib_in, resource_root_in};
 
+use super::CoreLoader;
+
 /// Release index used when `MAA4LINUX_RELEASE_API` is not set.
 pub const DEFAULT_RELEASE_API: &str =
     "https://api.github.com/repos/MaaAssistantArknights/MaaAssistantArknights/releases/latest";
@@ -222,6 +224,7 @@ impl DiskSpace for SystemDisk {
 pub struct Installer<'a> {
     pub fetcher: &'a dyn Fetcher,
     pub disk: &'a dyn DiskSpace,
+    pub loader: &'a dyn CoreLoader,
 }
 
 impl Installer<'_> {
@@ -241,7 +244,7 @@ impl Installer<'_> {
         let root = &layout.runtime_root;
         if runtime_is_usable(root) && !options.force {
             return Ok(Outcome::Skipped {
-                version: installed_version(root),
+                version: self.effective_version(root),
             });
         }
 
@@ -249,6 +252,25 @@ impl Installer<'_> {
             Some(from) if from.is_dir() => self.install_from_directory(layout, from),
             Some(from) => self.install_from_archive(layout, from),
             None => self.install_from_release(layout, release_api),
+        }
+    }
+
+    /// Load the core from `root` and ask it for its version.
+    fn probe_version(&self, root: &Path) -> Option<String> {
+        let lib = core_lib_in(root)?;
+        self.loader
+            .load_version(&lib)
+            .ok()
+            .map(|version| version.trim().to_owned())
+            .filter(|version| !version.is_empty())
+    }
+
+    /// Version shown when a runtime is skipped. Metadata is cheap; when it is
+    /// missing or says "unknown" (old installs), ask the core itself.
+    fn effective_version(&self, root: &Path) -> Option<String> {
+        match installed_version(root) {
+            Some(version) if version != "unknown" && !version.trim().is_empty() => Some(version),
+            other => self.probe_version(root).or(other),
         }
     }
 
@@ -344,7 +366,10 @@ impl Installer<'_> {
             });
         }
 
-        let version = installed_version(&source).unwrap_or_else(|| "unknown".to_owned());
+        let version = self
+            .probe_version(&source)
+            .or_else(|| installed_version(&source))
+            .unwrap_or_else(|| "unknown".to_owned());
         let origin = file_source(&source);
 
         let root = &layout.runtime_root;
@@ -1264,6 +1289,24 @@ mod tests {
         }
     }
 
+    struct NoLoader;
+
+    impl CoreLoader for NoLoader {
+        fn load_version(&self, _lib: &Path) -> Result<String, String> {
+            Err("fixture core cannot be loaded".to_owned())
+        }
+    }
+
+    struct FixedLoader(Option<&'static str>);
+
+    impl CoreLoader for FixedLoader {
+        fn load_version(&self, _lib: &Path) -> Result<String, String> {
+            self.0
+                .map(str::to_owned)
+                .ok_or_else(|| "fixture core cannot be loaded".to_owned())
+        }
+    }
+
     struct PanicReader;
 
     impl Read for PanicReader {
@@ -1477,6 +1520,7 @@ mod tests {
         let installer = Installer {
             fetcher: &fetcher,
             disk: &FixedDisk(1024 * 1024),
+            loader: &NoLoader,
         };
         let error = installer
             .install(
@@ -1513,6 +1557,7 @@ mod tests {
         let installer = Installer {
             fetcher: &fetcher,
             disk: &FixedDisk(u64::MAX),
+            loader: &NoLoader,
         };
         let outcome = installer
             .install(
@@ -1544,6 +1589,7 @@ mod tests {
         let installer = Installer {
             fetcher: &fetcher,
             disk: &FixedDisk(u64::MAX),
+            loader: &NoLoader,
         };
         let options = Options {
             force: true,
@@ -1575,6 +1621,76 @@ mod tests {
     }
 
     #[test]
+    fn directory_takeover_probes_the_core_version() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let layout = layout_at(directory.path());
+        let source = directory.path().join("existing-maa");
+        create_runtime(&source);
+
+        let fetcher = ScriptedFetcher::new(Vec::new());
+        let loader = FixedLoader(Some("v6.23.3"));
+        let installer = Installer {
+            fetcher: &fetcher,
+            disk: &FixedDisk(u64::MAX),
+            loader: &loader,
+        };
+        let options = Options {
+            force: false,
+            from: Some(source.clone()),
+        };
+        let outcome = installer
+            .install(&layout, &options, "http://fixture.invalid/latest")
+            .expect("take over");
+
+        let version = match &outcome {
+            Outcome::Installed { version, .. } => version,
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        assert_eq!(version, "v6.23.3");
+        let metadata: Value = serde_json::from_str(
+            &fs::read_to_string(source.join(".installed.json")).expect("metadata"),
+        )
+        .expect("json");
+        assert_eq!(metadata["version"], "v6.23.3");
+    }
+
+    #[test]
+    fn skip_uses_the_core_version_when_metadata_says_unknown() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let layout = layout_at(directory.path());
+        create_runtime(&layout.runtime_root);
+        fs::write(
+            layout.runtime_root.join(".installed.json"),
+            r#"{"version":"unknown"}"#,
+        )
+        .expect("metadata");
+
+        let fetcher = ScriptedFetcher::new(Vec::new());
+        let loader = FixedLoader(Some("v6.23.3"));
+        let installer = Installer {
+            fetcher: &fetcher,
+            disk: &FixedDisk(u64::MAX),
+            loader: &loader,
+        };
+        let outcome = installer
+            .install(
+                &layout,
+                &Options::default(),
+                "http://fixture.invalid/latest",
+            )
+            .expect("skip");
+
+        assert_eq!(
+            outcome,
+            Outcome::Skipped {
+                version: Some("v6.23.3".to_owned())
+            }
+        );
+        assert!(message(&outcome).contains("已存在 v6.23.3，跳过"));
+        assert!(fetcher.calls().is_empty());
+    }
+
+    #[test]
     fn a_failed_install_keeps_the_old_runtime_and_leaves_no_temp_directory() {
         let directory = tempfile::tempdir().expect("tempdir");
         let layout = layout_at(directory.path());
@@ -1594,6 +1710,7 @@ mod tests {
         let installer = Installer {
             fetcher: &fetcher,
             disk: &FixedDisk(u64::MAX),
+            loader: &NoLoader,
         };
         let options = Options {
             force: true,
