@@ -13,6 +13,9 @@ use crate::TouchMode;
 /// `AsstInstanceOptionKey::TouchMode` (value 2 in the C ABI).
 const TOUCH_MODE_KEY: i32 = 2;
 
+/// `AsstInstanceOptionKey::KillAdbOnExit` (value 5 in the C ABI).
+const KILL_ADB_ON_EXIT_KEY: i32 = 5;
+
 /// Largest screenshot accepted by [`Assistant::image`].
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -34,15 +37,25 @@ impl Assistant {
     }
 
     pub(crate) fn set_touch_mode(&self, mode: TouchMode) -> Result<(), String> {
-        let value = CString::new(mode.as_str()).expect("touch mode names contain no NUL");
+        self.set_instance_option(TOUCH_MODE_KEY, mode.as_str(), "TouchMode")
+    }
+
+    /// Ask MaaCore to kill the adb server when the assistant is destroyed.
+    pub(crate) fn set_kill_adb_on_exit(&self, enabled: bool) -> Result<(), String> {
+        let value = if enabled { "1" } else { "0" };
+        self.set_instance_option(KILL_ADB_ON_EXIT_KEY, value, "KillAdbOnExit")
+    }
+
+    fn set_instance_option(&self, key: i32, value: &str, name: &str) -> Result<(), String> {
+        let value = CString::new(value).expect("instance option values contain no NUL");
         // SAFETY: the handle is alive and `value` outlives the call.
-        let ok =
-            unsafe { binding::AsstSetInstanceOption(self.handle, TOUCH_MODE_KEY, value.as_ptr()) };
+        let ok = unsafe { binding::AsstSetInstanceOption(self.handle, key, value.as_ptr()) };
         if ok == 1 {
             Ok(())
         } else {
             Err(format!(
-                "AsstSetInstanceOption(TouchMode, {mode}) returned {ok}"
+                "AsstSetInstanceOption({name}, {}) returned {ok}",
+                value.to_string_lossy()
             ))
         }
     }
