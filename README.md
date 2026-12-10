@@ -64,7 +64,7 @@ export MAA4LINUX_DATA_DIR=$PWD/.dev/e2e
 ├── runtime/                # 解包后的官方运行时
 │   ├── libMaaCore.so
 │   ├── resource/           # 任务、模板、OCR 模型
-│   └── .installed.json     # 版本、来源、安装时间
+│   └── .installed.json     # 版本（安装后从核心读取）、来源、安装时间
 ├── downloads/              # 官方 tar.gz 与 .part 续传文件（安装后可删）
 └── user/                   # AsstSetUserDir 的目标
     ├── cache/

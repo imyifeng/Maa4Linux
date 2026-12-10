@@ -265,6 +265,34 @@ impl Installer<'_> {
             .filter(|version| !version.is_empty())
     }
 
+    /// Version written into `.installed.json`. Official packages ship no
+    /// checksum, so loading the core and reading `AsstGetVersion` is the
+    /// evidence that the artifact actually works.
+    fn verified_version(&self, root: &Path, archive: bool) -> Result<String, InstallError> {
+        let lib = core_lib_in(root).ok_or_else(|| InstallError::CoreProbe {
+            path: root.to_path_buf(),
+            reason: format!("missing {}", maa::CORE_LIB_NAME),
+            archive,
+        })?;
+        let version = self
+            .loader
+            .load_version(&lib)
+            .map_err(|reason| InstallError::CoreProbe {
+                path: root.to_path_buf(),
+                reason,
+                archive,
+            })?;
+        let version = version.trim();
+        if version.is_empty() {
+            return Err(InstallError::CoreProbe {
+                path: root.to_path_buf(),
+                reason: "AsstGetVersion returned an empty string".to_owned(),
+                archive,
+            });
+        }
+        Ok(version.to_owned())
+    }
+
     /// Version shown when a runtime is skipped. Metadata is cheap; when it is
     /// missing or says "unknown" (old installs), ask the core itself.
     fn effective_version(&self, root: &Path) -> Option<String> {
@@ -296,7 +324,8 @@ impl Installer<'_> {
         };
 
         let prepared = self.prepare_runtime(layout, &final_path, &info)?;
-        write_metadata(prepared.path(), &release.version, &release.url)?;
+        let version = self.verified_version(prepared.path(), true)?;
+        write_metadata(prepared.path(), &version, &release.url)?;
         let prepared = prepared.keep();
         if let Err(error) = commit_runtime(&layout.runtime_root, &prepared) {
             remove_path(&prepared);
@@ -304,7 +333,7 @@ impl Installer<'_> {
         }
 
         Ok(Outcome::Installed {
-            version: release.version,
+            version,
             source: release.url,
             root: layout.runtime_root.clone(),
             method: Method::Download,
@@ -322,10 +351,10 @@ impl Installer<'_> {
             source,
         })?;
         let info = verify_archive(&source)?;
-        let version = version_from_filename(&source).unwrap_or_else(|| "unknown".to_owned());
         let origin = file_source(&source);
 
         let prepared = self.prepare_runtime(layout, &source, &info)?;
+        let version = self.verified_version(prepared.path(), true)?;
         write_metadata(prepared.path(), &version, &origin)?;
         let prepared = prepared.keep();
         if let Err(error) = commit_runtime(&layout.runtime_root, &prepared) {
@@ -366,10 +395,7 @@ impl Installer<'_> {
             });
         }
 
-        let version = self
-            .probe_version(&source)
-            .or_else(|| installed_version(&source))
-            .unwrap_or_else(|| "unknown".to_owned());
+        let version = self.verified_version(&source, false)?;
         let origin = file_source(&source);
 
         let root = &layout.runtime_root;
@@ -1173,6 +1199,16 @@ pub enum InstallError {
         missing: &'static str,
     },
 
+    #[error("MaaCore 在 {} 无法加载或读取版本：{reason}", .path.display())]
+    CoreProbe {
+        path: PathBuf,
+        reason: String,
+        /// The core came from an archive (download or `--from *.tar.gz`), so a
+        /// failure means the package is unusable (exit 4). A directory is a
+        /// local runtime problem (exit 3).
+        archive: bool,
+    },
+
     #[error("找不到 {}；请传入一个目录或 .tar.gz 文件", .path.display())]
     FromMissing { path: PathBuf },
 
@@ -1201,7 +1237,13 @@ impl InstallError {
             | Self::CorruptArchive { .. }
             | Self::MissingContents { .. }
             | Self::UnsafeEntry { .. } => 4,
+            Self::CoreProbe {
+                archive: true, ..
+            } => 4,
             Self::NotARuntime { .. }
+            | Self::CoreProbe {
+                archive: false, ..
+            }
             | Self::FromMissing { .. }
             | Self::InvalidRoot { .. }
             | Self::Io { .. } => 3,
@@ -1245,6 +1287,12 @@ impl InstallError {
                 "传入包含 `libMaaCore.so` 与 `resource/tasks` 的 MAA 目录，或一个官方 `.tar.gz`"
                     .to_owned()
             }
+            Self::CoreProbe {
+                archive: true, ..
+            } => "删除下载的包后重试；若仍失败，上游发布包可能有问题".to_owned(),
+            Self::CoreProbe {
+                archive: false, ..
+            } => "确认该目录能在本机加载 MaaCore（缺共享库时先补齐依赖）".to_owned(),
             Self::Protocol { .. } => {
                 "检查网络/代理后重试；也可用 `--from` 指向本地已有的 MAA 运行时".to_owned()
             }
@@ -1622,10 +1670,11 @@ mod tests {
         fs::write(source.join(".installed.json"), r#"{"version":"v9.9.9"}"#).expect("metadata");
 
         let fetcher = ScriptedFetcher::new(Vec::new());
+        let loader = FixedLoader(Some("v9.9.9"));
         let installer = Installer {
             fetcher: &fetcher,
             disk: &FixedDisk(u64::MAX),
-            loader: &NoLoader,
+            loader: &loader,
         };
         let options = Options {
             force: true,
@@ -1688,6 +1737,81 @@ mod tests {
         )
         .expect("json");
         assert_eq!(metadata["version"], "v6.23.3");
+    }
+
+    #[test]
+    fn a_local_archive_is_probed_and_records_the_core_version() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let layout = layout_at(directory.path());
+        let package = directory.path().join("MAA-v1.2.3-linux-x86_64.tar.gz");
+        write_package(
+            &package,
+            &[
+                ("libMaaCore.so", b"core"),
+                ("resource/tasks/tasks.json", b"{}"),
+            ],
+        );
+
+        let fetcher = ScriptedFetcher::new(Vec::new());
+        let loader = FixedLoader(Some("v6.23.3"));
+        let installer = Installer {
+            fetcher: &fetcher,
+            disk: &FixedDisk(u64::MAX),
+            loader: &loader,
+        };
+        let options = Options {
+            force: false,
+            from: Some(package),
+        };
+        let outcome = installer
+            .install(&layout, &options, "http://fixture.invalid/latest")
+            .expect("install");
+
+        let version = match &outcome {
+            Outcome::Installed { version, .. } => version,
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        assert_eq!(version, "v6.23.3");
+        let metadata: Value = serde_json::from_str(
+            &fs::read_to_string(layout.runtime_root.join(".installed.json")).expect("metadata"),
+        )
+        .expect("json");
+        assert_eq!(metadata["version"], "v6.23.3");
+    }
+
+    #[test]
+    fn a_core_that_cannot_be_probed_is_not_installed() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let layout = layout_at(directory.path());
+        let package = directory.path().join("MAA-v1.2.3-linux-x86_64.tar.gz");
+        write_package(
+            &package,
+            &[
+                ("libMaaCore.so", b"core"),
+                ("resource/tasks/tasks.json", b"{}"),
+            ],
+        );
+
+        let fetcher = ScriptedFetcher::new(Vec::new());
+        let installer = Installer {
+            fetcher: &fetcher,
+            disk: &FixedDisk(u64::MAX),
+            loader: &NoLoader,
+        };
+        let options = Options {
+            force: false,
+            from: Some(package),
+        };
+        let error = installer
+            .install(&layout, &options, "http://fixture.invalid/latest")
+            .expect_err("the package cannot be verified");
+
+        assert!(matches!(
+            error,
+            InstallError::CoreProbe { archive: true, .. }
+        ));
+        assert_eq!(error.exit_code(), 4);
+        assert!(!layout.runtime_root.exists());
     }
 
     #[test]
