@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/app", "crates/maa"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "AGPL-3.0-only"
+repository = "https://github.com/imyifeng/Maa4Linux"
+
+[workspace.dependencies]
+maa-sys = { git = "https://github.com/MaaAssistantArknights/maa-cli", rev = "0a2b85d7" }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"

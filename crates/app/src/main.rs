@@ -1,0 +1,94 @@
+mod cli;
+mod config;
+mod paths;
+mod runtime;
+
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use config::{Config, ConfigLoadError};
+use paths::{Env, PathError, RuntimeLayout};
+use runtime::{RealCoreLoader, RuntimeError};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    match run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            if let Some(next_step) = error.next_step() {
+                eprintln!("next: {next_step}");
+            }
+            ExitCode::from(error.exit_code())
+        }
+    }
+}
+
+fn run(args: Vec<String>) -> Result<(), AppError> {
+    match cli::parse(args)? {
+        cli::Command::Help => {
+            print!("{}", cli::USAGE);
+            Ok(())
+        }
+        cli::Command::RuntimeInfo { json } => {
+            let env = Env::from_process();
+            let config_path = env.config_path()?;
+            let config = Config::load(&config_path).map_err(|source| AppError::Config {
+                path: config_path.clone(),
+                source,
+            })?;
+            let layout = RuntimeLayout::resolve(&config, &env)?;
+            let report = runtime::inspect(&layout, &RealCoreLoader)?;
+
+            if json {
+                println!("{}", runtime::json(&report));
+            } else {
+                print!("{}", runtime::human(&report));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum AppError {
+    #[error("{0}")]
+    Cli(#[from] cli::CliError),
+
+    #[error("cannot resolve paths: {0}")]
+    Paths(#[from] PathError),
+
+    #[error("invalid config at {}: {source}", .path.display())]
+    Config {
+        path: PathBuf,
+        #[source]
+        source: ConfigLoadError,
+    },
+
+    #[error("{0}")]
+    Runtime(#[from] RuntimeError),
+}
+
+impl AppError {
+    fn exit_code(&self) -> u8 {
+        match self {
+            Self::Cli(_) | Self::Paths(_) | Self::Config { .. } => 2,
+            Self::Runtime(_) => 3,
+        }
+    }
+
+    fn next_step(&self) -> Option<String> {
+        match self {
+            Self::Cli(error) => Some(error.next_step().to_owned()),
+            Self::Paths(_) => {
+                Some("set HOME (or XDG_CONFIG_HOME and XDG_DATA_HOME) and retry".to_owned())
+            }
+            Self::Config { .. } => {
+                Some("fix the field named above, or delete the file to use defaults".to_owned())
+            }
+            Self::Runtime(error) => Some(error.next_step().to_owned()),
+        }
+    }
+}
