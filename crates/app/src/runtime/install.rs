@@ -713,11 +713,18 @@ fn verify_archive(path: &Path) -> Result<ArchiveInfo, InstallError> {
     for entry in entries {
         let mut entry = entry.map_err(|error| corrupt(path, error))?;
         let entry_path = entry.path().map_err(|error| corrupt(path, error))?;
+        let kind = entry.header().entry_type();
         let normalized = normalize_entry(&entry_path).ok_or_else(|| InstallError::UnsafeEntry {
             path: path.to_path_buf(),
             entry: entry_path.display().to_string(),
         })?;
-        let kind = entry.header().entry_type();
+
+        // The official package starts with a `./` directory entry for the
+        // archive root. It carries no content and is not an escape.
+        if normalized.as_os_str().is_empty() {
+            io::copy(&mut entry, &mut io::sink()).map_err(|error| corrupt(path, error))?;
+            continue;
+        }
 
         if kind.is_file() {
             uncompressed_bytes = uncompressed_bytes
@@ -785,6 +792,11 @@ fn extract_archive(archive: &Path, parent: &Path) -> Result<tempfile::TempDir, I
             entry: entry_path.display().to_string(),
         })?;
 
+        // The `./` archive-root entry has nothing to extract.
+        if normalized.as_os_str().is_empty() {
+            continue;
+        }
+
         let kind = entry.header().entry_type();
         if !(kind.is_file() || kind.is_dir() || kind.is_symlink() || kind.is_hard_link()) {
             return Err(InstallError::UnsafeEntry {
@@ -818,17 +830,22 @@ fn corrupt(path: &Path, error: impl std::fmt::Display) -> InstallError {
     }
 }
 
-/// Reject absolute paths, `..`, and anything empty before unpacking.
+/// Reject absolute paths, `..`, and empty paths before unpacking.
+///
+/// A path made only of `.` components (the official package's `./` root
+/// entry) normalizes to an empty path; callers skip it.
 fn normalize_entry(path: &Path) -> Option<PathBuf> {
     let mut normalized = PathBuf::new();
+    let mut saw_component = false;
     for component in path.components() {
+        saw_component = true;
         match component {
             Component::Normal(part) => normalized.push(part),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
         }
     }
-    (!normalized.as_os_str().is_empty()).then_some(normalized)
+    saw_component.then_some(normalized)
 }
 
 // ---------------------------------------------------------------------------
@@ -1421,6 +1438,20 @@ mod tests {
     }
 
     #[test]
+    fn the_official_dot_slash_root_entry_is_accepted() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let package = directory.path().join("MAA-v1.2.3-linux-x86_64.tar.gz");
+        let mut tar = raw_tar_member("./", b"", b'5');
+        tar.extend(raw_tar_entry("./libMaaCore.so", b"core"));
+        tar.extend(raw_tar_entry("./resource/tasks/tasks.json", b"{}"));
+        tar.extend_from_slice(&[0u8; 1024]);
+        fs::write(&package, gzip(&tar)).expect("write package");
+
+        let info = verify_archive(&package).expect("official package layout");
+        assert_eq!(info.uncompressed_bytes, 4 + 2);
+    }
+
+    #[test]
     fn corrupt_gzip_is_rejected() {
         let directory = tempfile::tempdir().expect("tempdir");
         let package = directory.path().join("broken.tar.gz");
@@ -1463,6 +1494,10 @@ mod tests {
     /// The tar crate refuses to *write* `..` paths, so build raw headers for
     /// the traversal case.
     fn raw_tar_entry(name: &str, data: &[u8]) -> Vec<u8> {
+        raw_tar_member(name, data, b'0')
+    }
+
+    fn raw_tar_member(name: &str, data: &[u8], kind: u8) -> Vec<u8> {
         let mut header = [0u8; 512];
         header[..name.len()].copy_from_slice(name.as_bytes());
         header[100..108].copy_from_slice(b"0000644\0");
@@ -1471,7 +1506,7 @@ mod tests {
         header[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
         header[136..148].copy_from_slice(b"00000000000\0");
         header[148..156].copy_from_slice(b"        ");
-        header[156] = b'0';
+        header[156] = kind;
         let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
         header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
 
