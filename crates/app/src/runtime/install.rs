@@ -1189,18 +1189,19 @@ pub enum InstallError {
 }
 
 impl InstallError {
-    /// `3` for an unusable runtime, `4` for failures acquiring it.
+    /// `3` for an unusable local runtime, `4` for a download or archive that
+    /// could not be turned into one.
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::HttpStatus { .. }
             | Self::Network { .. }
             | Self::Interrupted { .. }
             | Self::InsufficientSpace { .. }
-            | Self::Protocol { .. } => 4,
-            Self::CorruptArchive { .. }
+            | Self::Protocol { .. }
+            | Self::CorruptArchive { .. }
             | Self::MissingContents { .. }
-            | Self::UnsafeEntry { .. }
-            | Self::NotARuntime { .. }
+            | Self::UnsafeEntry { .. } => 4,
+            Self::NotARuntime { .. }
             | Self::FromMissing { .. }
             | Self::InvalidRoot { .. }
             | Self::Io { .. } => 3,
@@ -1459,7 +1460,7 @@ mod tests {
 
         let error = verify_archive(&package).expect_err("must reject");
         assert!(matches!(error, InstallError::CorruptArchive { .. }));
-        assert_eq!(error.exit_code(), 3);
+        assert_eq!(error.exit_code(), 4);
         assert!(error.next_step().contains("删除"));
     }
 
