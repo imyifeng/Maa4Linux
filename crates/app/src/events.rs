@@ -1,8 +1,14 @@
 //! Printing the core event stream for `connect --follow`.
 
 use std::io::{self, Write};
+use std::time::Duration;
 
 use maa::{CoreEvent, Session, SessionEvent};
+
+use crate::signals;
+
+/// How often the follower wakes up to notice Ctrl-C / SIGTERM.
+const TICK: Duration = Duration::from_millis(100);
 
 /// Renders events as human lines or one JSON object per line.
 pub struct Printer {
@@ -28,24 +34,37 @@ impl Printer {
     }
 }
 
-/// Print core events until the session closes (or the process is interrupted).
+/// Print core events until the session closes or a stop is requested.
 ///
 /// A closed pipe (`maa4linux connect --follow | head`) is a normal stop.
-pub fn follow(session: &Session, printer: &Printer) -> io::Result<()> {
+pub fn follow_events(session: &Session, printer: &Printer) -> io::Result<FollowOutcome> {
     loop {
-        match session.events().recv() {
+        if signals::interrupted() {
+            return Ok(FollowOutcome::Interrupted);
+        }
+
+        match session.events().recv_timeout(TICK) {
             Ok(SessionEvent::Core(event)) => {
                 if let Err(error) = printer.print(&event) {
                     if error.kind() == io::ErrorKind::BrokenPipe {
-                        return Ok(());
+                        return Ok(FollowOutcome::Closed);
                     }
                     return Err(error);
                 }
             }
-            Ok(SessionEvent::Closed) | Err(_) => return Ok(()),
-            Ok(_) => {}
+            Ok(SessionEvent::Closed) => return Ok(FollowOutcome::Closed),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                return Ok(FollowOutcome::Closed);
+            }
+            Ok(_) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowOutcome {
+    Closed,
+    Interrupted,
 }
 
 #[cfg(test)]

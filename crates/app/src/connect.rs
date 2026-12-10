@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use maa::{
     CaptureError, ConnectFailure, ConnectRequest, ConnectState, CoreConfig, RealCoreFactory,
@@ -12,14 +12,20 @@ use maa::{
 use crate::AppError;
 use crate::cli::ConnectArgs;
 use crate::config::Config;
-use crate::events::Printer;
+use crate::events::{self, FollowOutcome, Printer};
 use crate::paths::{Env, RuntimeLayout};
 use crate::runtime::RuntimeError;
+use crate::signals;
+
+/// How often a blocking wait wakes up to notice Ctrl-C / SIGTERM.
+const TICK: Duration = Duration::from_millis(100);
 
 /// Extra time the CLI waits for a capture reply beyond the actor's own timeout.
 const CAPTURE_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 
-pub fn run(args: ConnectArgs) -> Result<(), AppError> {
+pub fn run(args: ConnectArgs) -> Result<u8, AppError> {
+    signals::install();
+
     let env = Env::from_process();
     let config_path = env.config_path()?;
     let config = Config::load(&config_path).map_err(|source| AppError::Config {
@@ -48,11 +54,23 @@ pub fn run(args: ConnectArgs) -> Result<(), AppError> {
     let ack = session
         .connect(request.clone(), timeout)
         .map_err(|_| AppError::Init("the core actor stopped".to_owned()))?;
-    ack.recv().map_err(|_| {
-        AppError::Connect(ConnectFailure::CoreFailed {
-            detail: "the core actor stopped before connecting".to_owned(),
-        })
-    })??;
+    loop {
+        match ack.recv_timeout(TICK) {
+            Ok(result) => {
+                result?;
+                break;
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) if signals::interrupted() => {
+                return Err(AppError::Interrupted);
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                return Err(AppError::Connect(ConnectFailure::CoreFailed {
+                    detail: "the core actor stopped before connecting".to_owned(),
+                }));
+            }
+        }
+    }
 
     status(
         follow,
@@ -78,11 +96,15 @@ pub fn run(args: ConnectArgs) -> Result<(), AppError> {
     }
 
     if follow {
-        crate::events::follow(&session, &printer).map_err(AppError::Events)?;
+        let outcome = events::follow_events(&session, &printer).map_err(AppError::Events)?;
+        if outcome == FollowOutcome::Interrupted {
+            session.shutdown();
+            return Err(AppError::Interrupted);
+        }
     }
 
     session.shutdown();
-    Ok(())
+    Ok(0)
 }
 
 /// Open the core actor for the resolved runtime layout.
@@ -122,11 +144,15 @@ fn status(follow: bool, line: impl std::fmt::Display) {
 
 pub(crate) fn wait_for_ready(session: &Session) -> Result<String, AppError> {
     loop {
-        match session.events().recv() {
+        match session.events().recv_timeout(TICK) {
             Ok(SessionEvent::Ready { version }) => return Ok(version),
             Ok(SessionEvent::InitFailed { reason }) => return Err(AppError::Init(reason)),
             Ok(_) => continue,
-            Err(_) => {
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) if signals::interrupted() => {
+                return Err(AppError::Interrupted);
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 return Err(AppError::Init(
                     "the core actor stopped during initialization".to_owned(),
                 ));
@@ -140,7 +166,7 @@ pub(crate) fn wait_for_connection(
     printer: Option<&Printer>,
 ) -> Result<maa::DeviceInfo, AppError> {
     loop {
-        match session.events().recv() {
+        match session.events().recv_timeout(TICK) {
             Ok(SessionEvent::State(ConnectState::Connected { device })) => return Ok(device),
             Ok(SessionEvent::State(ConnectState::Failed { reason })) => {
                 return Err(AppError::Connect(reason));
@@ -152,7 +178,16 @@ pub(crate) fn wait_for_connection(
                 }
                 continue;
             }
-            Ok(SessionEvent::Closed) | Err(_) => {
+            Ok(SessionEvent::Closed) => {
+                return Err(AppError::Connect(ConnectFailure::CoreFailed {
+                    detail: "the core actor stopped before connecting".to_owned(),
+                }));
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) if signals::interrupted() => {
+                return Err(AppError::Interrupted);
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 return Err(AppError::Connect(ConnectFailure::CoreFailed {
                     detail: "the core actor stopped before connecting".to_owned(),
                 }));
@@ -169,13 +204,25 @@ fn save_screenshot(session: &Session, path: &PathBuf, follow: bool) -> Result<()
         })
     })?;
 
-    let png = match reply.recv_timeout(CAPTURE_REPLY_TIMEOUT) {
-        Ok(Ok(png)) => png,
-        Ok(Err(error)) => return Err(AppError::Capture(error)),
-        Err(_) => {
-            return Err(AppError::Capture(CaptureError::Timeout {
-                after: CAPTURE_REPLY_TIMEOUT,
-            }));
+    let deadline = Instant::now() + CAPTURE_REPLY_TIMEOUT;
+    let png = loop {
+        match reply.recv_timeout(TICK) {
+            Ok(Ok(png)) => break png,
+            Ok(Err(error)) => return Err(AppError::Capture(error)),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) if signals::interrupted() => {
+                return Err(AppError::Interrupted);
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                return Err(AppError::Capture(CaptureError::Timeout {
+                    after: CAPTURE_REPLY_TIMEOUT,
+                }));
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                return Err(AppError::Capture(CaptureError::Core {
+                    reason: "the core actor stopped".to_owned(),
+                }));
+            }
         }
     };
 

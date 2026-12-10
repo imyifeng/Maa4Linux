@@ -1051,7 +1051,7 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
-fn utc_now() -> String {
+pub(crate) fn utc_now() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
@@ -1237,13 +1237,9 @@ impl InstallError {
             | Self::CorruptArchive { .. }
             | Self::MissingContents { .. }
             | Self::UnsafeEntry { .. } => 4,
-            Self::CoreProbe {
-                archive: true, ..
-            } => 4,
+            Self::CoreProbe { archive: true, .. } => 4,
             Self::NotARuntime { .. }
-            | Self::CoreProbe {
-                archive: false, ..
-            }
+            | Self::CoreProbe { archive: false, .. }
             | Self::FromMissing { .. }
             | Self::InvalidRoot { .. }
             | Self::Io { .. } => 3,
@@ -1287,12 +1283,12 @@ impl InstallError {
                 "传入包含 `libMaaCore.so` 与 `resource/tasks` 的 MAA 目录，或一个官方 `.tar.gz`"
                     .to_owned()
             }
-            Self::CoreProbe {
-                archive: true, ..
-            } => "删除下载的包后重试；若仍失败，上游发布包可能有问题".to_owned(),
-            Self::CoreProbe {
-                archive: false, ..
-            } => "确认该目录能在本机加载 MaaCore（缺共享库时先补齐依赖）".to_owned(),
+            Self::CoreProbe { archive: true, .. } => {
+                "删除下载的包后重试；若仍失败，上游发布包可能有问题".to_owned()
+            }
+            Self::CoreProbe { archive: false, .. } => {
+                "确认该目录能在本机加载 MaaCore（缺共享库时先补齐依赖）".to_owned()
+            }
             Self::Protocol { .. } => {
                 "检查网络/代理后重试；也可用 `--from` 指向本地已有的 MAA 运行时".to_owned()
             }

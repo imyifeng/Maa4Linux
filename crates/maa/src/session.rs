@@ -451,17 +451,15 @@ impl Session {
         }
     }
 
-    /// Stop the actor without waiting for core teardown.
+    /// Stop the actor, joining its teardown.
     ///
-    /// The detached thread keeps the [`Core`] guard alive until it finishes,
-    /// and [`Core::load`] refuses to replace a still-loaded library, so this
-    /// cannot unload code the actor is executing. Use it only when the process
-    /// is about to exit (a forced Ctrl-C or a stuck stop).
+    /// Joining is what runs `AsstDestroy` and therefore joins MaaCore's own
+    /// callback thread. The library itself is never unloaded ([`Core::load`]
+    /// refuses to replace a still-loaded library), so a late callback cannot
+    /// run into unmapped code. Use it only when the process is about to exit
+    /// (a forced Ctrl-C or a stuck stop).
     pub fn abort(&mut self) {
-        let _ = self.commands.send(ActorCommand::Shutdown);
-        self.close_events();
-        // Dropping the JoinHandle detaches the actor.
-        self.join.take();
+        self.shutdown();
     }
 
     fn close_events(&mut self) {

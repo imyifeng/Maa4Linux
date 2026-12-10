@@ -1,4 +1,5 @@
-//! Command-line parsing. `runtime info`, `runtime install`, `connect`, `run` and `logs` exist today.
+//! Command-line parsing. `runtime info`, `runtime install`, `connect`, `run`,
+//! `stop` and `logs` exist today.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -16,6 +17,7 @@ Usage:
   maa4linux runtime install [--force] [--from <目录|tar.gz>]
   maa4linux connect [--follow [--json]] [options]
   maa4linux run --task <spec> [--task <spec>]... [options]
+  maa4linux stop
   maa4linux logs [-f|--follow] [--json]
 
 Commands:
@@ -23,6 +25,7 @@ Commands:
   runtime install  Download and verify a runtime, or take over an existing one
   connect          Connect to a device and optionally save one screenshot
   run              Connect, append the given tasks and follow the task chain
+  stop             Ask a running `run` to stop (SIGTERM, same path as Ctrl-C)
   logs             Print or follow <data>/user/debug/asst.log
 
 Run task spec:
@@ -63,6 +66,7 @@ pub enum Command {
     RuntimeInstall { force: bool, from: Option<String> },
     Connect(ConnectArgs),
     Run(RunArgs),
+    Stop,
     Logs(LogsArgs),
 }
 
@@ -166,6 +170,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, CliError
         "runtime" => parse_runtime(args),
         "connect" => parse_connect(args),
         "run" => parse_run(args),
+        "stop" => {
+            reject_extra(args)?;
+            Ok(Command::Stop)
+        }
         "logs" => parse_logs(args),
         other => Err(CliError::UnknownCommand(other.to_owned())),
     }
@@ -652,6 +660,15 @@ mod tests {
     fn run_requires_at_least_one_task() {
         assert_eq!(parse_args(&["run"]), Err(CliError::MissingTask));
         assert_eq!(parse_args(&["run", "--json"]), Err(CliError::MissingTask));
+    }
+
+    #[test]
+    fn stop_takes_no_arguments() {
+        assert_eq!(parse_args(&["stop"]), Ok(Command::Stop));
+        assert_eq!(
+            parse_args(&["stop", "--json"]),
+            Err(CliError::UnexpectedArgument("--json".to_owned()))
+        );
     }
 
     #[test]

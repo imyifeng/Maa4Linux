@@ -67,6 +67,7 @@ export MAA4LINUX_DATA_DIR=$PWD/.dev/e2e
 │   └── .installed.json     # 版本（安装后从核心读取）、来源、安装时间
 ├── downloads/              # 官方 tar.gz 与 .part 续传文件（安装后可删）
 ├── logs.json               # `logs -f` 的续读偏移
+├── run.pid                 # 正在运行的 `run`：pid、设备、启动时间
 └── user/                   # AsstSetUserDir 的目标
     ├── cache/
     └── debug/asst.log      # 核心日志（64 MB 轮转）
@@ -92,6 +93,7 @@ maa4linux runtime info [--json]
 maa4linux runtime install [--force] [--from <目录|tar.gz>]
 maa4linux connect [--address <serial|host:port>] [--screencap <png>] [--follow] [--json]
 maa4linux run --task <spec> [--task <spec>]... [--json]
+maa4linux stop
 maa4linux logs [-f|--follow] [--json]
 ```
 
@@ -101,6 +103,11 @@ maa4linux logs [-f|--follow] [--json]
 maa4linux run --task StartUp
 maa4linux run --task 'Fight{stage="1-7",times=6,medicine=1}'
 ```
+
+`stop` 从 `<data>/run.pid` 读出正在运行的 `run`（pid、设备、启动时间），发送 SIGTERM；
+`run` 收到后走与 `Ctrl-C` 相同的路径（`AsstStop` → 等终态 → 以 `130` 退出）。
+没有运行中的进程时 `stop` 退出码为 `2` 并说明原因。`connect` 连接期间按 `Ctrl-C`
+会关闭核心会话后退出（退出码 `130`），不会留下 adb 子进程。
 
 ## 退出码
 
@@ -112,7 +119,7 @@ maa4linux run --task 'Fight{stage="1-7",times=6,medicine=1}'
 | `4` | 下载/解包失败（网络、HTTP、磁盘空间、包损坏或内容不完整） |
 | `5` | 连接失败（adb 缺失、设备未授权、地址拒绝、超时、掉线） |
 | `6` | 任务失败（含 `StartUp` 等待主界面超时） |
-| `130` | 用户 `Ctrl-C` 中断 |
+| `130` | 用户中止（`Ctrl-C` 或 `maa4linux stop`） |
 
 每条错误都会在 stderr 给出 `next:` 提示。`runtime install` 中断后重跑同一条命令会从
 `downloads/*.part` 续传。

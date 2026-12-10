@@ -445,8 +445,8 @@ mod tests {
 
     #[test]
     fn invalid_cpu_ocr_is_rejected() {
-        let error = Config::parse(r#"{"core":{"cpu_ocr":"yes"}}"#)
-            .expect_err("a string is not a boolean");
+        let error =
+            Config::parse(r#"{"core":{"cpu_ocr":"yes"}}"#).expect_err("a string is not a boolean");
         let message = error.to_string();
         assert!(message.contains("core.cpu_ocr"), "{message}");
         assert!(message.contains("true or false"), "{message}");

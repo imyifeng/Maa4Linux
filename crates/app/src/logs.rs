@@ -333,7 +333,10 @@ fn read_follow_state(state_path: &Path, log_path: &Path) -> Option<(u64, u64)> {
     if Path::new(path) != log_path {
         return None;
     }
-    Some((value.get("inode")?.as_u64()?, value.get("offset")?.as_u64()?))
+    Some((
+        value.get("inode")?.as_u64()?,
+        value.get("offset")?.as_u64()?,
+    ))
 }
 
 #[cfg(test)]

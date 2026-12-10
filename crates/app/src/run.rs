@@ -7,7 +7,7 @@
 //! - `6`  at least one task chain failed
 //! - `130` the user interrupted the run with Ctrl-C
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use maa::{
@@ -21,6 +21,8 @@ use crate::config::Config;
 use crate::connect;
 use crate::events::Printer;
 use crate::paths::{Env, RuntimeLayout};
+use crate::signals;
+use crate::state;
 
 /// How often the loop wakes up to notice SIGINT and stop deadlines.
 const TICK: Duration = Duration::from_millis(100);
@@ -32,17 +34,14 @@ const STOP_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// `AsstStop`. WPF uses one minute; half of that keeps Ctrl-C responsive.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
-static INTERRUPTS: AtomicU8 = AtomicU8::new(0);
-
-extern "C" fn on_sigint(_signal: libc::c_int) {
-    INTERRUPTS.fetch_add(1, Ordering::SeqCst);
+/// Removes `<data>/run.pid` on every normal exit path.
+struct RunPidGuard {
+    data_root: PathBuf,
 }
 
-fn install_sigint_handler() {
-    INTERRUPTS.store(0, Ordering::SeqCst);
-    // SAFETY: the handler only touches an atomic, which is async-signal-safe.
-    unsafe {
-        libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t);
+impl Drop for RunPidGuard {
+    fn drop(&mut self) {
+        state::clear_run_state(&self.data_root);
     }
 }
 
@@ -54,6 +53,10 @@ pub fn run(args: RunArgs) -> Result<u8, AppError> {
             reason: error.to_string(),
         })?;
     }
+
+    // Handle Ctrl-C and `maa4linux stop` (SIGTERM) from this point on, so an
+    // interrupt during connect still shuts the actor down in order.
+    signals::install();
 
     let env = Env::from_process();
     let config_path = env.config_path()?;
@@ -103,7 +106,6 @@ pub fn run(args: RunArgs) -> Result<u8, AppError> {
         status(json, format!("resolution: {width}x{height}"));
     }
 
-    install_sigint_handler();
     let reply = session.run(args.tasks).map_err(|_| AppError::TaskFailed {
         detail: "the core actor stopped before the tasks started".to_owned(),
     })?;
@@ -116,6 +118,19 @@ pub fn run(args: RunArgs) -> Result<u8, AppError> {
     };
     status(json, format!("tasks:      {:?}", started.task_ids));
 
+    let run_state = state::RunState::current(request.address.clone());
+    if let Some(run_state) = run_state {
+        state::write_run_state(&layout.data_root, &run_state).map_err(|source| {
+            AppError::State {
+                path: state::run_state_path(&layout.data_root),
+                source,
+            }
+        })?;
+    }
+    let _run_pid = RunPidGuard {
+        data_root: layout.data_root.clone(),
+    };
+
     follow(&mut session, &printer, json)
 }
 
@@ -124,11 +139,11 @@ fn follow(session: &mut Session, printer: &Printer, json: bool) -> Result<u8, Ap
     let mut stop_deadline: Option<Instant> = None;
 
     loop {
-        let signals = INTERRUPTS.load(Ordering::SeqCst);
+        let signals_seen = signals::count();
 
-        if signals > 0 && !interrupted {
+        if signals_seen > 0 && !interrupted {
             interrupted = true;
-            status(json, "收到 Ctrl-C，正在停止任务…");
+            status(json, "收到停止请求（Ctrl-C 或 SIGTERM），正在停止任务…");
             match session.stop() {
                 Ok(reply) => match reply.recv_timeout(STOP_REPLY_TIMEOUT) {
                     Ok(Ok(())) => status(json, "AsstStop 已接受，等待终态…"),
@@ -138,7 +153,7 @@ fn follow(session: &mut Session, printer: &Printer, json: bool) -> Result<u8, Ap
                 Err(_) => status(json, "核心会话已关闭，无法发送 AsstStop"),
             }
             stop_deadline = Some(Instant::now() + STOP_TIMEOUT);
-        } else if interrupted && signals > 1 {
+        } else if interrupted && signals_seen > 1 {
             status(json, "再次收到 Ctrl-C，强制退出");
             session.abort();
             return Ok(130);
