@@ -318,6 +318,7 @@ dependencies = [
 name = "maa4linux"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "flate2",
  "libc",
  "maa",

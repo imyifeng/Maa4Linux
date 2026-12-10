@@ -12,12 +12,14 @@ use std::path::{Path, PathBuf};
 mod assistant;
 pub mod events;
 pub mod session;
+pub mod task;
 
 pub use events::{CoreEvent, EventKind};
 pub use session::{
     CaptureError, ConnectFailure, ConnectRequest, ConnectState, CoreApi, CoreConfig, CoreFactory,
-    DeviceInfo, RealCoreFactory, Session, SessionEvent,
+    DeviceInfo, RealCoreFactory, RunOutcome, RunStarted, Session, SessionEvent, TaskError,
 };
+pub use task::{FightParams, StartUpParams, TaskSpec, TaskSpecError, TaskType};
 
 /// Name of the MaaCore shared library on Linux.
 pub const CORE_LIB_NAME: &str = "libMaaCore.so";

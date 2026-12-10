@@ -12,6 +12,7 @@ name = "maa4linux"
 path = "src/main.rs"
 
 [dependencies]
+crossbeam-channel.workspace = true
 flate2.workspace = true
 libc.workspace = true
 maa = { path = "../maa" }

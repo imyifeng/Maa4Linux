@@ -24,6 +24,7 @@ use crate::assistant::Assistant;
 use crate::events::{
     CoreEvent, DEFAULT_EVENT_CAPACITY, EventKind, EventReceiver, EventSender, event_bus,
 };
+use crate::task::TaskSpec;
 use crate::{Core, TouchMode};
 use crossbeam_channel::{self as channel, Receiver, RecvTimeoutError, Sender, unbounded};
 
@@ -184,6 +185,51 @@ pub enum CaptureError {
     Core { reason: String },
 }
 
+/// Why a task chain could not be appended, started or stopped.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TaskError {
+    #[error("not connected; connect to a device before running tasks")]
+    NotConnected,
+
+    #[error("a task chain is already running")]
+    AlreadyRunning,
+
+    #[error("{0}")]
+    Invalid(#[from] crate::task::TaskSpecError),
+
+    #[error("MaaCore rejected the {task} task (AsstAppendTask returned 0) with params {params}")]
+    AppendRejected { task: &'static str, params: String },
+
+    #[error("MaaCore rejected AsstStart: {reason}")]
+    StartRejected { reason: String },
+
+    #[error("MaaCore rejected AsstStop: {reason}")]
+    StopRejected { reason: String },
+
+    #[error("MaaCore call failed: {0}")]
+    Core(String),
+}
+
+/// Acknowledgement that the task chain was appended and started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunStarted {
+    pub task_ids: Vec<i32>,
+}
+
+/// Terminal result of one `run` task chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// MaaCore sent `AllTasksCompleted` and no task chain failed.
+    Completed { task_ids: Vec<i32> },
+    /// At least one task chain reported an error.
+    Failed {
+        task_ids: Vec<i32>,
+        reasons: Vec<String>,
+    },
+    /// `AsstStop` stopped the chain (normally after Ctrl-C).
+    Stopped { task_ids: Vec<i32> },
+}
+
 /// Events produced by the actor, in order.
 #[derive(Debug)]
 pub enum SessionEvent {
@@ -196,6 +242,9 @@ pub enum SessionEvent {
     /// One core callback, in the order MaaCore emitted it. Sub-task events
     /// may be preceded by an `Overflow` when the callback queue was full.
     Core(CoreEvent),
+    /// The task chain reached a terminal state. Sent once, after every core
+    /// event that belongs to the run has been forwarded.
+    Run(RunOutcome),
     /// The actor thread has stopped; no further events arrive.
     Closed,
 }
@@ -220,6 +269,15 @@ pub trait CoreApi {
 
     /// `AsstConnected()`.
     fn connected(&mut self) -> bool;
+
+    /// `AsstAppendTask`; returns the task id (always > 0) or a readable error.
+    fn append_task(&mut self, task: &TaskSpec) -> Result<i32, String>;
+
+    /// `AsstStart`.
+    fn start(&mut self) -> Result<(), String>;
+
+    /// `AsstStop`.
+    fn stop(&mut self) -> Result<(), String>;
 
     /// Drain callback messages, classified and in callback order.
     fn take_events(&mut self) -> Vec<CoreEvent> {
@@ -341,6 +399,30 @@ impl Session {
         Ok(result)
     }
 
+    /// Append and start a task chain. The reply carries the MaaCore task ids;
+    /// progress and the terminal outcome arrive as [`SessionEvent::Core`] and
+    /// [`SessionEvent::Run`].
+    pub fn run(
+        &self,
+        tasks: Vec<TaskSpec>,
+    ) -> Result<Receiver<Result<RunStarted, TaskError>>, SessionClosed> {
+        let (reply, result) = channel::bounded(1);
+        self.commands
+            .send(ActorCommand::Run { tasks, reply })
+            .map_err(|_| SessionClosed)?;
+        Ok(result)
+    }
+
+    /// Ask MaaCore to stop the running task chain. Acknowledges `AsstStop`;
+    /// the terminal [`SessionEvent::Run`] follows from the core callbacks.
+    pub fn stop(&self) -> Result<Receiver<Result<(), TaskError>>, SessionClosed> {
+        let (reply, result) = channel::bounded(1);
+        self.commands
+            .send(ActorCommand::Stop { reply })
+            .map_err(|_| SessionClosed)?;
+        Ok(result)
+    }
+
     /// Stop the actor and wait up to [`SHUTDOWN_TIMEOUT`] for `AsstDestroy`.
     ///
     /// If the core does not stop in time (for example while an adb call is
@@ -382,6 +464,13 @@ enum ActorCommand {
     Capture {
         reply: Sender<Result<Vec<u8>, CaptureError>>,
     },
+    Run {
+        tasks: Vec<TaskSpec>,
+        reply: Sender<Result<RunStarted, TaskError>>,
+    },
+    Stop {
+        reply: Sender<Result<(), TaskError>>,
+    },
     Shutdown,
 }
 
@@ -390,12 +479,21 @@ struct PendingCapture {
     deadline: Instant,
 }
 
+/// Task-chain state the actor tracks between callbacks.
+struct PendingRun {
+    task_ids: Vec<i32>,
+    failures: Vec<String>,
+    last_subtask_error: Option<(String, String)>,
+    stopping: bool,
+}
+
 struct Actor {
     api: Box<dyn CoreApi>,
     commands: Receiver<ActorCommand>,
     events: Sender<SessionEvent>,
     state: Arc<RwLock<ConnectState>>,
     pending_capture: Option<PendingCapture>,
+    pending_run: Option<PendingRun>,
     connect_timeout: Duration,
 }
 
@@ -424,6 +522,7 @@ fn run_actor(
         events,
         state,
         pending_capture: None,
+        pending_run: None,
         connect_timeout: DEFAULT_CONNECT_TIMEOUT,
     };
     actor.run();
@@ -443,12 +542,17 @@ impl Actor {
                     ack,
                 }) => self.connect(request, timeout, ack),
                 Ok(ActorCommand::Capture { reply }) => self.capture(reply),
+                Ok(ActorCommand::Run { tasks, reply }) => self.run_tasks(tasks, reply),
+                Ok(ActorCommand::Stop { reply }) => self.stop_tasks(reply),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             self.tick(Instant::now());
         }
 
+        if self.pending_run.is_some() {
+            let _ = self.api.stop();
+        }
         if let Some(pending) = self.pending_capture.take() {
             let _ = pending.reply.send(Err(CaptureError::Core {
                 reason: "session closed".to_owned(),
@@ -525,6 +629,80 @@ impl Actor {
         });
     }
 
+    /// Validate, append every task, then start the chain in one command so the
+    /// caller cannot observe a half-appended queue.
+    fn run_tasks(&mut self, tasks: Vec<TaskSpec>, reply: Sender<Result<RunStarted, TaskError>>) {
+        if !matches!(self.state(), ConnectState::Connected { .. }) {
+            let _ = reply.send(Err(TaskError::NotConnected));
+            return;
+        }
+        if self.pending_run.is_some() {
+            let _ = reply.send(Err(TaskError::AlreadyRunning));
+            return;
+        }
+        if tasks.is_empty() {
+            let _ = reply.send(Err(TaskError::Core(
+                "no tasks were given; pass at least one --task".to_owned(),
+            )));
+            return;
+        }
+
+        // Defence in depth: the CLI validates too, but no invalid spec may
+        // reach AsstAppendTask.
+        if let Err(error) = tasks.iter().try_for_each(TaskSpec::validate) {
+            let _ = reply.send(Err(TaskError::Invalid(error)));
+            return;
+        }
+
+        let mut task_ids = Vec::with_capacity(tasks.len());
+        for task in &tasks {
+            match self.api.append_task(task) {
+                Ok(task_id) => task_ids.push(task_id),
+                Err(_) => {
+                    let _ = reply.send(Err(TaskError::AppendRejected {
+                        task: task.task_type().as_str(),
+                        params: task.params(),
+                    }));
+                    return;
+                }
+            }
+        }
+
+        if let Err(reason) = self.api.start() {
+            // AsstStart only fails when the queue cannot run; drop whatever
+            // was appended so the next attempt starts from a clean queue.
+            let _ = self.api.stop();
+            let _ = reply.send(Err(TaskError::StartRejected { reason }));
+            return;
+        }
+
+        self.pending_run = Some(PendingRun {
+            task_ids: task_ids.clone(),
+            failures: Vec::new(),
+            last_subtask_error: None,
+            stopping: false,
+        });
+        let _ = reply.send(Ok(RunStarted { task_ids }));
+    }
+
+    fn stop_tasks(&mut self, reply: Sender<Result<(), TaskError>>) {
+        let Some(run) = self.pending_run.as_mut() else {
+            // Ctrl-C can race with AllTasksCompleted; nothing to stop is fine.
+            let _ = reply.send(Ok(()));
+            return;
+        };
+
+        run.stopping = true;
+        match self.api.stop() {
+            Ok(()) => {
+                let _ = reply.send(Ok(()));
+            }
+            Err(reason) => {
+                let _ = reply.send(Err(TaskError::StopRejected { reason }));
+            }
+        }
+    }
+
     fn tick(&mut self, now: Instant) {
         self.poll_events();
 
@@ -546,11 +724,23 @@ impl Actor {
 
     /// Forward every callback message the core produced since the last tick.
     fn poll_events(&mut self) {
-        for event in self.api.take_events() {
+        let events = self.api.take_events();
+        let mut outcome = None;
+
+        for event in events {
+            if let Some(run) = self.pending_run.as_mut() {
+                observe_run(run, &event, &mut outcome);
+            }
+
             // A slow caller blocks here on purpose: that is the signal for the
             // callback queue to start dropping sub-tasks, instead of hiding
             // the backlog in an unbounded channel.
             let _ = self.events.send(SessionEvent::Core(event));
+        }
+
+        if let Some(outcome) = outcome {
+            self.pending_run = None;
+            let _ = self.events.send(SessionEvent::Run(outcome));
         }
     }
 
@@ -620,6 +810,120 @@ impl Actor {
 
         wait.max(Duration::from_millis(1))
     }
+}
+
+/// Fold one core callback into the pending task chain state.
+fn observe_run(run: &mut PendingRun, event: &CoreEvent, outcome: &mut Option<RunOutcome>) {
+    // The first terminal event wins: a stop requested while the core was
+    // finishing must not be turned into `Completed` by a late
+    // `AllTasksCompleted` (or vice versa).
+    if outcome.is_some() {
+        return;
+    }
+
+    match event.kind {
+        EventKind::SubTask if event.msg_id == 20000 => {
+            // SubTaskError: the most useful text is the failed node and the
+            // optional why (MaaCore only sends why for some nodes). Prefer
+            // `details.task` (the resource task, e.g. `StartUpBegin`) over
+            // `subtask` (the C++ class, usually `ProcessTask`).
+            let subtask = subtask_name(event);
+            if !subtask.is_empty() || !event.why.is_empty() {
+                run.last_subtask_error = Some((subtask, event.why.clone()));
+            }
+        }
+        EventKind::TaskChain if event.msg_id == 10000 => {
+            run.failures
+                .push(failure_reason(event, run.last_subtask_error.as_ref()));
+            run.last_subtask_error = None;
+        }
+        EventKind::TaskChain if event.msg_id == 10004 => {
+            // TaskChainStopped: a user stop, or the core tearing the queue
+            // down after an exception (no AllTasksCompleted follows then).
+            *outcome = Some(if run.stopping || run.failures.is_empty() {
+                RunOutcome::Stopped {
+                    task_ids: run.task_ids.clone(),
+                }
+            } else {
+                RunOutcome::Failed {
+                    task_ids: run.task_ids.clone(),
+                    reasons: std::mem::take(&mut run.failures),
+                }
+            });
+        }
+        EventKind::AllTasksCompleted => {
+            let task_ids = run.task_ids.clone();
+            *outcome = Some(if run.failures.is_empty() {
+                RunOutcome::Completed { task_ids }
+            } else {
+                RunOutcome::Failed {
+                    task_ids,
+                    reasons: std::mem::take(&mut run.failures),
+                }
+            });
+        }
+        _ => {}
+    }
+}
+
+fn raw_str<'a>(event: &'a CoreEvent, name: &str) -> &'a str {
+    event
+        .raw
+        .get(name)
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+}
+
+/// The resource task that failed (`details.task`), falling back to the
+/// C++ class name in `subtask`.
+fn subtask_name(event: &CoreEvent) -> String {
+    event
+        .details
+        .get("task")
+        .and_then(|value| value.as_str())
+        .or_else(|| event.raw.get("subtask").and_then(|value| value.as_str()))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Compose the failure line from what the core actually said. MaaCore sends
+/// no `why` for ordinary start-up timeouts, so `StartUp` failures get the
+/// phrase the ticket asks for, plus the last sub-task as evidence.
+fn failure_reason(event: &CoreEvent, last_subtask: Option<&(String, String)>) -> String {
+    let chain = raw_str(event, "taskchain");
+    let chain = if chain.is_empty() { "任务链" } else { chain };
+
+    let mut detail = event.why.clone();
+    if detail.is_empty()
+        && let Some(error) = event
+            .raw
+            .get("details")
+            .and_then(|details| details.get("error"))
+            .and_then(|error| error.as_str())
+    {
+        detail = error.to_owned();
+    }
+
+    if detail.is_empty() {
+        if chain == "StartUp" {
+            detail.push_str("等待主界面超时");
+            if let Some((subtask, _)) = last_subtask.filter(|(subtask, _)| !subtask.is_empty()) {
+                detail.push_str(&format!("（最后子任务: {subtask}）"));
+            }
+        } else if let Some((subtask, why)) = last_subtask {
+            if !why.is_empty() {
+                detail = format!("{subtask}: {why}");
+            } else if !subtask.is_empty() {
+                detail = format!("未能在时限内完成（最后子任务: {subtask}）");
+            } else {
+                detail.push_str("未能在时限内完成");
+            }
+        } else {
+            detail.push_str("未能在时限内完成");
+        }
+    }
+
+    format!("{chain}: {detail}")
 }
 
 // --- Real MaaCore adapter -------------------------------------------------
@@ -801,6 +1105,20 @@ impl CoreApi for RealCore {
             .unwrap_or(false)
     }
 
+    fn append_task(&mut self, task: &TaskSpec) -> Result<i32, String> {
+        let params = task.params();
+        self.assistant()?
+            .append_task(task.task_type().as_str(), &params)
+    }
+
+    fn start(&mut self) -> Result<(), String> {
+        self.assistant()?.start()
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        self.assistant()?.stop()
+    }
+
     fn take_events(&mut self) -> Vec<CoreEvent> {
         self.drain_events()
     }
@@ -976,6 +1294,7 @@ impl fmt::Display for SessionEvent {
             Self::InitFailed { reason } => write!(f, "init failed: {reason}"),
             Self::State(state) => write!(f, "{state:?}"),
             Self::Core(event) => write!(f, "core: {event:?}"),
+            Self::Run(outcome) => write!(f, "run: {outcome:?}"),
             Self::Closed => f.write_str("closed"),
         }
     }
@@ -984,6 +1303,7 @@ impl fmt::Display for SessionEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::task::{FightParams, StartUpParams};
     use std::sync::Mutex;
 
     const FAKE_VERSION: &str = "fake 1.0";
@@ -1012,6 +1332,14 @@ mod tests {
         failure: Option<ConnectFailure>,
         image: Option<Vec<u8>>,
         events: Vec<CoreEvent>,
+        append_error: Option<String>,
+        start: Result<(), String>,
+        stop: Result<(), String>,
+        next_task_id: i32,
+        start_events: Vec<CoreEvent>,
+        stop_events: Vec<CoreEvent>,
+        started_events_sent: bool,
+        stopped_events_sent: bool,
         calls: Calls,
     }
 
@@ -1026,6 +1354,14 @@ mod tests {
                 failure: None,
                 image: None,
                 events: Vec::new(),
+                append_error: None,
+                start: Ok(()),
+                stop: Ok(()),
+                next_task_id: 0,
+                start_events: Vec::new(),
+                stop_events: Vec::new(),
+                started_events_sent: true,
+                stopped_events_sent: true,
                 calls: Calls::default(),
             }
         }
@@ -1071,11 +1407,47 @@ mod tests {
             self.polls >= self.connected_after_polls
         }
 
+        fn append_task(&mut self, task: &TaskSpec) -> Result<i32, String> {
+            self.calls
+                .push(format!("append:{}:{}", task.task_type(), task.params()));
+            if let Some(reason) = &self.append_error {
+                return Err(reason.clone());
+            }
+            self.next_task_id += 1;
+            Ok(self.next_task_id)
+        }
+
+        fn start(&mut self) -> Result<(), String> {
+            self.calls.push("start");
+            let result = self.start.clone();
+            if result.is_ok() {
+                self.started_events_sent = false;
+            }
+            result
+        }
+
+        fn stop(&mut self) -> Result<(), String> {
+            self.calls.push("stop");
+            let result = self.stop.clone();
+            if result.is_ok() {
+                self.stopped_events_sent = false;
+            }
+            result
+        }
+
         fn take_connection_failure(&mut self) -> Option<ConnectFailure> {
             self.failure.take()
         }
 
         fn take_events(&mut self) -> Vec<CoreEvent> {
+            if !self.started_events_sent && !self.start_events.is_empty() {
+                self.started_events_sent = true;
+                return std::mem::take(&mut self.start_events);
+            }
+            if !self.stopped_events_sent && !self.stop_events.is_empty() {
+                self.stopped_events_sent = true;
+                return std::mem::take(&mut self.stop_events);
+            }
             std::mem::take(&mut self.events)
         }
 
@@ -1501,6 +1873,209 @@ mod tests {
                 address: "emulator-5554".to_owned()
             })
         );
+    }
+
+    fn startup() -> TaskSpec {
+        TaskSpec::StartUp(StartUpParams::default())
+    }
+
+    fn fight() -> TaskSpec {
+        TaskSpec::Fight(FightParams::new("1-7", 6))
+    }
+
+    fn connect_ready(session: &Session) {
+        let ack = session
+            .connect(request(), Duration::from_secs(5))
+            .expect("session open");
+        assert_eq!(ack.recv_timeout(Duration::from_secs(1)), Ok(Ok(())));
+        wait_state(session, |state| {
+            matches!(state, ConnectState::Connected { .. })
+        });
+    }
+
+    fn wait_run(session: &Session) -> RunOutcome {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match session.events().recv_timeout(remaining) {
+                Ok(SessionEvent::Run(outcome)) => return outcome,
+                Ok(_) => continue,
+                Err(error) => panic!("run outcome not reached: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn run_appends_tasks_then_starts() {
+        let core = FakeCore::ready();
+        let calls = core.calls.clone();
+        let session = spawn(core);
+        wait_ready(&session);
+        connect_ready(&session);
+
+        let reply = session.run(vec![startup(), fight()]).expect("session open");
+        let started = reply
+            .recv_timeout(Duration::from_secs(1))
+            .expect("run acknowledgement")
+            .expect("accepted");
+        assert_eq!(started.task_ids, vec![1, 2]);
+
+        assert_eq!(
+            calls.snapshot(),
+            [
+                "probe",
+                "touch:maatouch",
+                "connect:emulator-5554",
+                "append:StartUp:{\"client_type\":\"Official\",\"start_game_enabled\":true}",
+                "append:Fight:{\"stage\":\"1-7\",\"times\":6}",
+                "start",
+            ]
+        );
+    }
+
+    #[test]
+    fn run_before_connect_is_rejected_without_touching_the_core() {
+        let core = FakeCore::default();
+        let calls = core.calls.clone();
+        let session = spawn(core);
+        wait_ready(&session);
+
+        let reply = session.run(vec![startup()]).expect("session open");
+        assert_eq!(
+            reply.recv_timeout(Duration::from_secs(1)),
+            Ok(Err(TaskError::NotConnected))
+        );
+        assert!(calls.snapshot().is_empty());
+    }
+
+    #[test]
+    fn invalid_tasks_never_reach_the_core() {
+        let core = FakeCore::ready();
+        let calls = core.calls.clone();
+        let session = spawn(core);
+        wait_ready(&session);
+        connect_ready(&session);
+
+        let invalid = TaskSpec::Fight(FightParams {
+            stage: String::new(),
+            times: Some(6),
+            ..FightParams::default()
+        });
+        let reply = session.run(vec![invalid]).expect("session open");
+        let acknowledgement = reply
+            .recv_timeout(Duration::from_secs(1))
+            .expect("acknowledgement");
+        assert!(
+            matches!(acknowledgement, Err(TaskError::Invalid(_))),
+            "{acknowledgement:?}"
+        );
+        assert_eq!(
+            calls.snapshot(),
+            ["probe", "touch:maatouch", "connect:emulator-5554"]
+        );
+    }
+
+    #[test]
+    fn run_reports_all_tasks_completed() {
+        let core = FakeCore {
+            start_events: vec![
+                CoreEvent::from_message(10001, r#"{"taskchain":"StartUp","taskid":1}"#),
+                CoreEvent::from_message(3, r#"{"taskid":1,"finished_tasks":[1]}"#),
+            ],
+            ..FakeCore::ready()
+        };
+        let session = spawn(core);
+        wait_ready(&session);
+        connect_ready(&session);
+
+        let reply = session.run(vec![startup()]).expect("session open");
+        let started = reply.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
+        assert_eq!(started.task_ids, vec![1]);
+
+        assert_eq!(
+            wait_run(&session),
+            RunOutcome::Completed { task_ids: vec![1] }
+        );
+    }
+
+    #[test]
+    fn run_reports_a_startup_timeout_with_the_core_context() {
+        let core = FakeCore {
+            start_events: vec![
+                CoreEvent::from_message(10001, r#"{"taskchain":"StartUp","taskid":1}"#),
+                CoreEvent::from_message(
+                    20000,
+                    r#"{"taskchain":"StartUp","taskid":1,"subtask":"ProcessTask","details":{"task":"StartUpBegin"}}"#,
+                ),
+                CoreEvent::from_message(10000, r#"{"taskchain":"StartUp","taskid":1}"#),
+                CoreEvent::from_message(3, r#"{"taskid":1,"finished_tasks":[1]}"#),
+            ],
+            ..FakeCore::ready()
+        };
+        let session = spawn(core);
+        wait_ready(&session);
+        connect_ready(&session);
+
+        session.run(vec![startup()]).expect("session open");
+
+        let outcome = wait_run(&session);
+        let RunOutcome::Failed { reasons, .. } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert!(reasons[0].contains("等待主界面超时"), "{reasons:?}");
+        assert!(reasons[0].contains("StartUpBegin"), "{reasons:?}");
+    }
+
+    #[test]
+    fn stop_waits_for_the_core_terminal_event() {
+        let core = FakeCore {
+            start_events: vec![CoreEvent::from_message(
+                10001,
+                r#"{"taskchain":"Fight","taskid":1}"#,
+            )],
+            stop_events: vec![
+                CoreEvent::from_message(10004, r#"{"taskchain":"Fight","taskid":1}"#),
+                // A late completion must not overwrite the user stop.
+                CoreEvent::from_message(3, r#"{"taskid":1,"finished_tasks":[]}"#),
+            ],
+            ..FakeCore::ready()
+        };
+        let calls = core.calls.clone();
+        let session = spawn(core);
+        wait_ready(&session);
+        connect_ready(&session);
+
+        session.run(vec![fight()]).expect("session open");
+        let reply = session.stop().expect("session open");
+        assert_eq!(reply.recv_timeout(Duration::from_secs(1)), Ok(Ok(())));
+
+        assert_eq!(
+            wait_run(&session),
+            RunOutcome::Stopped { task_ids: vec![1] }
+        );
+        assert!(calls.snapshot().contains(&"stop".to_owned()));
+    }
+
+    #[test]
+    fn a_rejected_append_names_the_task_and_params() {
+        let core = FakeCore {
+            append_error: Some("AsstAppendTask returned 0".to_owned()),
+            ..FakeCore::ready()
+        };
+        let session = spawn(core);
+        wait_ready(&session);
+        connect_ready(&session);
+
+        let reply = session.run(vec![fight()]).expect("session open");
+        let acknowledgement = reply.recv_timeout(Duration::from_secs(1)).unwrap();
+        match acknowledgement {
+            Err(TaskError::AppendRejected { task, params }) => {
+                assert_eq!(task, "Fight");
+                assert_eq!(params, r#"{"stage":"1-7","times":6}"#);
+            }
+            other => panic!("expected AppendRejected, got {other:?}"),
+        }
     }
 
     #[test]
