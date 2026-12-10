@@ -11,7 +11,7 @@
 
 目标：终端里看到完整任务流，不要求界面好看。
 
-- [x] workspace 与 crate 划分（`maa-sys` 依赖 pin、`runtime`、`app`、`ui-kit`）
+- [x] workspace 与 crate 划分（`maa`：FFI 封装 + actor；`app`：CLI、runtime、config）
 - [x] FFI 层：`libloading` 加载 `libMaaCore.so`，封装 26 个现代 API
 - [x] 运行时目录：XDG 布局 + `MAA4LINUX_DATA_DIR` 覆盖
 - [x] core 获取：下载官方 `MAA-v*-linux-x86_64.tar.gz`（断点续传 + 进度 + 校验）
@@ -39,7 +39,7 @@
 - [ ] 开始 / 停止 + 状态机（Idle / Running / Stopping）
 - [ ] 日志面板：`uniform_list` 虚拟化 + 等级着色 + 自动滚底
 - [ ] 连接页：ADB 路径探测、地址历史、触控模式、连接测试
-- [ ] 设置：界面（主题 / 语言）、启动（自启）
+- [ ] 设置：主题（Light/Dark）、开机自启（语言选择 M3）
 - [ ] 单实例 + 二次启动激活已有窗口
 - [ ] `.desktop` 文件 + 图标，能作为应用启动
 
