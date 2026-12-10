@@ -1,87 +1,11 @@
 //! End-to-end tests for `maa4linux connect`.
 
+mod common;
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::Path;
 
-use tempfile::TempDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_maa4linux");
-
-struct TestEnv {
-    directory: TempDir,
-    config_home: PathBuf,
-    data_home: PathBuf,
-    home: PathBuf,
-}
-
-impl TestEnv {
-    fn new() -> Self {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let base = directory.path();
-
-        Self {
-            config_home: base.join("config"),
-            data_home: base.join("data"),
-            home: base.join("home"),
-            directory,
-        }
-    }
-
-    fn command(&self) -> Command {
-        let mut command = Command::new(BIN);
-        command
-            .env("XDG_CONFIG_HOME", &self.config_home)
-            .env("XDG_DATA_HOME", &self.data_home)
-            .env("HOME", &self.home)
-            .env_remove("MAA4LINUX_DATA_DIR")
-            .env_remove("MAA4LINUX_RUNTIME_ROOT");
-        command
-    }
-
-    fn config_path(&self) -> PathBuf {
-        self.config_home.join("maa4linux").join("config.json")
-    }
-
-    fn write_config(&self, json: &str) {
-        let path = self.config_path();
-        fs::create_dir_all(path.parent().expect("config parent")).expect("config dir");
-        fs::write(path, json).expect("write config");
-    }
-
-    fn hanging_adb(&self) -> PathBuf {
-        let path = self.directory.path().join("hang-adb");
-        fs::write(&path, "#!/bin/sh\nsleep 15\n").expect("write hang-adb");
-        let mut permissions = fs::metadata(&path).expect("metadata").permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).expect("chmod hang-adb");
-        path
-    }
-
-    fn use_test_runtime(&self) -> bool {
-        let Some(root) = std::env::var_os("MAA4LINUX_TEST_RUNTIME") else {
-            return false;
-        };
-        self.write_config(&format!(
-            r#"{{"runtime":{{"root":{}}}}}"#,
-            serde_json::to_string(Path::new(&root)).expect("json path")
-        ));
-        true
-    }
-}
-
-fn run(command: &mut Command) -> Output {
-    command.output().expect("run maa4linux")
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
+use common::{TestEnv, run, stderr, stdout};
 
 #[test]
 fn connect_help_lists_the_flags() {

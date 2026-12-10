@@ -1035,6 +1035,7 @@ fn file_source(path: &Path) -> String {
 }
 
 /// `MAA-v6.23.3-linux-x86_64.tar.gz` -> `v6.23.3`.
+#[cfg(test)]
 pub fn version_from_filename(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let version = name.strip_prefix("MAA-")?.strip_suffix(ASSET_SUFFIX)?;

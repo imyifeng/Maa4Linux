@@ -75,7 +75,6 @@ impl Overrides {
 /// A connected actor, ready for a screenshot, event following or tasks.
 pub(crate) struct Started {
     pub session: Session,
-    pub device: DeviceInfo,
 }
 
 pub(crate) fn start(
@@ -132,7 +131,8 @@ pub(crate) fn start(
     }
 
     // The caller owns the session from here; dropping it runs `shutdown`.
-    Ok(Started { session, device })
+    let _ = &device;
+    Ok(Started { session })
 }
 
 /// Open the core actor for the resolved runtime layout.
