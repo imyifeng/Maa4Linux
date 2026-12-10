@@ -585,6 +585,7 @@ struct PendingRun {
     failures: Vec<String>,
     last_subtask_error: Option<(String, String)>,
     stopping: bool,
+    started_at: Instant,
 }
 
 struct Actor {
@@ -794,6 +795,7 @@ impl Actor {
             failures: Vec::new(),
             last_subtask_error: None,
             stopping: false,
+            started_at: Instant::now(),
         });
         self.next_connection_check = Some(Instant::now() + POLL_INTERVAL);
         let _ = reply.send(Ok(RunStarted { task_ids }));
@@ -1000,8 +1002,11 @@ fn observe_run(run: &mut PendingRun, event: &CoreEvent, outcome: &mut Option<Run
             }
         }
         EventKind::TaskChain if event.msg_id == 10000 => {
-            run.failures
-                .push(failure_reason(event, run.last_subtask_error.as_ref()));
+            run.failures.push(failure_reason(
+                event,
+                run.last_subtask_error.as_ref(),
+                run.started_at.elapsed(),
+            ));
             run.last_subtask_error = None;
         }
         EventKind::TaskChain if event.msg_id == 10004 => {
@@ -1053,10 +1058,21 @@ fn subtask_name(event: &CoreEvent) -> String {
         .to_owned()
 }
 
-/// Compose the failure line from what the core actually said. MaaCore sends
-/// no `why` for ordinary start-up timeouts, so `StartUp` failures get the
-/// phrase the ticket asks for, plus the last sub-task as evidence.
-fn failure_reason(event: &CoreEvent, last_subtask: Option<&(String, String)>) -> String {
+/// Minimum wall-clock time before a `StartUp` failure without a core `why`
+/// is described as a start-up timeout. MaaCore's own start-up timeout was
+/// observed around 111 s; anything faster is a different failure.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Compose the failure line from what the core actually said.
+///
+/// A core-provided `why` (or `details.error`) always wins. The ticket's
+/// "等待主界面超时" wording is only used for `StartUp` when the core gave no
+/// reason *and* the chain really ran for at least [`STARTUP_TIMEOUT`].
+fn failure_reason(
+    event: &CoreEvent,
+    last_subtask: Option<&(String, String)>,
+    elapsed: Duration,
+) -> String {
     let chain = raw_str(event, "taskchain");
     let chain = if chain.is_empty() { "任务链" } else { chain };
 
@@ -1072,7 +1088,7 @@ fn failure_reason(event: &CoreEvent, last_subtask: Option<&(String, String)>) ->
     }
 
     if detail.is_empty() {
-        if chain == "StartUp" {
+        if chain == "StartUp" && elapsed >= STARTUP_TIMEOUT {
             detail.push_str("等待主界面超时");
             if let Some((subtask, _)) = last_subtask.filter(|(subtask, _)| !subtask.is_empty()) {
                 detail.push_str(&format!("（最后子任务: {subtask}）"));
@@ -2222,7 +2238,7 @@ mod tests {
     }
 
     #[test]
-    fn run_reports_a_startup_timeout_with_the_core_context() {
+    fn run_does_not_claim_a_startup_timeout_that_did_not_happen() {
         let core = FakeCore {
             start_events: vec![
                 CoreEvent::from_message(10001, r#"{"taskchain":"StartUp","taskid":1}"#),
@@ -2246,8 +2262,36 @@ mod tests {
             panic!("expected Failed, got {outcome:?}");
         };
         assert_eq!(reasons.len(), 1, "{reasons:?}");
-        assert!(reasons[0].contains("等待主界面超时"), "{reasons:?}");
+        assert!(!reasons[0].contains("等待主界面超时"), "{reasons:?}");
         assert!(reasons[0].contains("StartUpBegin"), "{reasons:?}");
+    }
+
+    #[test]
+    fn failure_reason_prefers_the_core_why_over_the_timeout_phrase() {
+        let event = CoreEvent::from_message(
+            10000,
+            r#"{"taskchain":"StartUp","taskid":1,"why":"游戏未安装"}"#,
+        );
+        let reason = failure_reason(
+            &event,
+            Some(&("StartUpBegin".to_owned(), String::new())),
+            STARTUP_TIMEOUT,
+        );
+        assert_eq!(reason, "StartUp: 游戏未安装");
+    }
+
+    #[test]
+    fn failure_reason_uses_the_timeout_phrase_only_after_the_threshold() {
+        let event = CoreEvent::from_message(10000, r#"{"taskchain":"StartUp","taskid":1}"#);
+        let last = ("StartUpBegin".to_owned(), String::new());
+
+        let timed_out = failure_reason(&event, Some(&last), STARTUP_TIMEOUT);
+        assert!(timed_out.contains("等待主界面超时"), "{timed_out}");
+        assert!(timed_out.contains("StartUpBegin"), "{timed_out}");
+
+        let quick = failure_reason(&event, Some(&last), Duration::from_secs(1));
+        assert!(!quick.contains("等待主界面超时"), "{quick}");
+        assert!(quick.contains("未能在时限内完成"), "{quick}");
     }
 
     #[test]
