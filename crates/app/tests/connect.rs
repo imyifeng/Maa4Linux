@@ -98,6 +98,8 @@ fn connect_help_lists_the_flags() {
         "--touch-mode",
         "--timeout",
         "--screencap",
+        "--follow",
+        "--json",
     ] {
         assert!(stdout.contains(flag), "missing {flag} in:\n{stdout}");
     }

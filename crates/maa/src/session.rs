@@ -20,19 +20,21 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{
-    self as channel, Receiver, RecvTimeoutError, Sender, TryRecvError, unbounded,
-};
-use serde_json::Value;
-
 use crate::assistant::Assistant;
+use crate::events::{
+    CoreEvent, DEFAULT_EVENT_CAPACITY, EventKind, EventReceiver, EventSender, event_bus,
+};
 use crate::{Core, TouchMode};
+use crossbeam_channel::{self as channel, Receiver, RecvTimeoutError, Sender, unbounded};
 
 /// Default connection timeout when a caller does not set one.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often `AsstConnected()` is polled while connecting.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How often the actor drains callback messages when nothing else is due.
+pub const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// How long the actor waits for `AsstGetImage` to produce a frame.
 pub const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,9 +50,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// stuck inside an adb call can keep it busy for tens of seconds. The actor
 /// thread is detached once this budget is spent so the process can exit.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// MaaCore's `AsstMsg::ConnectionInfo` id.
-const CONNECTION_INFO: i32 = 2;
 
 /// One connection attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +193,9 @@ pub enum SessionEvent {
     InitFailed { reason: String },
     /// Every state-machine transition is reported here.
     State(ConnectState),
+    /// One core callback, in the order MaaCore emitted it. Sub-task events
+    /// may be preceded by an `Overflow` when the callback queue was full.
+    Core(CoreEvent),
     /// The actor thread has stopped; no further events arrive.
     Closed,
 }
@@ -219,7 +221,12 @@ pub trait CoreApi {
     /// `AsstConnected()`.
     fn connected(&mut self) -> bool;
 
-    /// Drain core callbacks and return a terminal connection failure, if any.
+    /// Drain callback messages, classified and in callback order.
+    fn take_events(&mut self) -> Vec<CoreEvent> {
+        Vec::new()
+    }
+
+    /// Return a terminal connection failure noticed while draining callbacks.
     fn take_connection_failure(&mut self) -> Option<ConnectFailure> {
         None
     }
@@ -278,7 +285,7 @@ impl Session {
     /// [`SessionEvent::Ready`] (or `InitFailed`) before sending commands.
     pub fn spawn(factory: Box<dyn CoreFactory>) -> Self {
         let (command_sender, command_receiver) = unbounded();
-        let (event_sender, event_receiver) = unbounded();
+        let (event_sender, event_receiver) = channel::bounded(DEFAULT_EVENT_CAPACITY);
         let state = Arc::new(RwLock::new(ConnectState::Idle));
         let actor_state = Arc::clone(&state);
 
@@ -519,6 +526,8 @@ impl Actor {
     }
 
     fn tick(&mut self, now: Instant) {
+        self.poll_events();
+
         if let ConnectState::Connecting { deadline, .. } = self.state() {
             if let Some(reason) = self.api.take_connection_failure() {
                 self.fail(reason);
@@ -533,6 +542,16 @@ impl Actor {
         }
 
         self.poll_capture(now);
+    }
+
+    /// Forward every callback message the core produced since the last tick.
+    fn poll_events(&mut self) {
+        for event in self.api.take_events() {
+            // A slow caller blocks here on purpose: that is the signal for the
+            // callback queue to start dropping sub-tasks, instead of hiding
+            // the backlog in an unbounded channel.
+            let _ = self.events.send(SessionEvent::Core(event));
+        }
     }
 
     fn poll_capture(&mut self, now: Instant) {
@@ -597,6 +616,7 @@ impl Actor {
                     .min(CAPTURE_POLL_INTERVAL),
             );
         }
+        wait = wait.min(EVENT_POLL_INTERVAL);
 
         wait.max(Duration::from_millis(1))
     }
@@ -605,19 +625,11 @@ impl Actor {
 // --- Real MaaCore adapter -------------------------------------------------
 
 struct CallbackSink {
-    sender: Sender<CoreConnectionInfo>,
-}
-
-#[derive(Debug)]
-struct CoreConnectionInfo {
-    what: String,
-    why: String,
-    uuid: Option<String>,
-    resolution: Option<(u32, u32)>,
+    sender: EventSender,
 }
 
 unsafe extern "C" fn on_core_message(msg_id: i32, details: *const c_char, userdata: *mut c_void) {
-    if msg_id != CONNECTION_INFO || details.is_null() || userdata.is_null() {
+    if details.is_null() || userdata.is_null() {
         return;
     }
 
@@ -626,39 +638,11 @@ unsafe extern "C" fn on_core_message(msg_id: i32, details: *const c_char, userda
     let sink = unsafe { &*(userdata as *const CallbackSink) };
     // SAFETY: MaaCore passes a NUL-terminated JSON string for the lifetime of
     // this call.
-    let Ok(text) = unsafe { CStr::from_ptr(details) }.to_str() else {
-        return;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(text) else {
-        return;
-    };
+    let text = unsafe { CStr::from_ptr(details) }.to_string_lossy();
 
-    let field = |name: &str| {
-        value
-            .get(name)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let details = value.get("details");
-    let dimension = |name: &str| {
-        details
-            .and_then(|details| details.get(name))
-            .and_then(Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok())
-    };
-    let resolution = dimension("width").zip(dimension("height"));
-
-    let _ = sink.sender.try_send(CoreConnectionInfo {
-        what: field("what"),
-        why: field("why"),
-        uuid: value
-            .get("uuid")
-            .and_then(Value::as_str)
-            .filter(|uuid| !uuid.is_empty())
-            .map(str::to_owned),
-        resolution,
-    });
+    // `send` never blocks the core thread; under backpressure it sacrifices
+    // the oldest sub-task messages and reports the loss later as Overflow.
+    sink.sender.send(CoreEvent::from_message(msg_id, &text));
 }
 
 struct RealCore {
@@ -666,7 +650,8 @@ struct RealCore {
     // then the callback sink, and only then the library is unloaded.
     assistant: Option<Assistant>,
     _sink: Box<CallbackSink>,
-    events: Receiver<CoreConnectionInfo>,
+    events: EventReceiver,
+    failure: Option<ConnectFailure>,
     request: Option<ConnectRequest>,
     device: DeviceInfo,
     _core: Core,
@@ -705,7 +690,7 @@ impl RealCore {
             ));
         }
 
-        let (sender, events) = channel::bounded(64);
+        let (sender, events) = event_bus(DEFAULT_EVENT_CAPACITY);
         let sink = Box::new(CallbackSink { sender });
         let userdata = (&*sink as *const CallbackSink).cast_mut().cast::<c_void>();
         let assistant = Assistant::create(Some(on_core_message), userdata)?;
@@ -714,6 +699,7 @@ impl RealCore {
             assistant: Some(assistant),
             _sink: sink,
             events,
+            failure: None,
             request: None,
             device: DeviceInfo::default(),
             _core: core,
@@ -726,32 +712,52 @@ impl RealCore {
             .ok_or_else(|| "assistant handle is gone".to_owned())
     }
 
-    fn drain_callbacks(&mut self) -> Option<ConnectFailure> {
-        let mut failure = None;
+    fn drain_events(&mut self) -> Vec<CoreEvent> {
+        let mut events = Vec::new();
 
-        loop {
-            match self.events.try_recv() {
-                Ok(info) => {
-                    if let Some(uuid) = info.uuid {
-                        self.device.uuid = Some(uuid);
-                    }
-                    if let Some(resolution) = info.resolution {
-                        self.device.resolution = Some(resolution);
-                    }
-                    if info.what == "ConnectFailed" && failure.is_none() {
-                        if let Some(request) = &self.request {
-                            failure = Some(classify_failure(request, &info.why));
-                        } else {
-                            failure = Some(ConnectFailure::CoreFailed { detail: info.why });
-                        }
-                    }
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break,
-            }
+        while let Ok(event) = self.events.try_recv() {
+            self.absorb(&event);
+            events.push(event);
         }
 
-        failure
+        events
+    }
+
+    /// Pull device details and connection failures out of a callback without
+    /// altering the event itself.
+    fn absorb(&mut self, event: &CoreEvent) {
+        if event.kind != EventKind::Connection {
+            return;
+        }
+
+        if let Some(uuid) = event
+            .raw
+            .get("uuid")
+            .and_then(serde_json::Value::as_str)
+            .filter(|uuid| !uuid.is_empty())
+        {
+            self.device.uuid = Some(uuid.to_owned());
+        }
+
+        let details = event.raw.get("details");
+        let dimension = |name: &str| {
+            details
+                .and_then(|details| details.get(name))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+        };
+        if let Some(resolution) = dimension("width").zip(dimension("height")) {
+            self.device.resolution = Some(resolution);
+        }
+
+        if event.what == "ConnectFailed" && self.failure.is_none() {
+            self.failure = Some(match &self.request {
+                Some(request) => classify_failure(request, &event.why),
+                None => ConnectFailure::CoreFailed {
+                    detail: event.why.clone(),
+                },
+            });
+        }
     }
 }
 
@@ -759,6 +765,7 @@ impl Drop for RealCore {
     fn drop(&mut self) {
         // Destroy the handle first so no callback can run after the sink drops.
         self.assistant.take();
+        self._sink.sender.close();
     }
 }
 
@@ -778,7 +785,8 @@ impl CoreApi for RealCore {
     fn async_connect(&mut self, request: &ConnectRequest) -> Result<i32, String> {
         // Drop callbacks left over from a previous attempt so a stale failure
         // cannot end this one.
-        let _ = self.drain_callbacks();
+        let _ = self.drain_events();
+        self.failure = None;
         self.request = Some(request.clone());
         self.device = DeviceInfo::default();
 
@@ -793,8 +801,12 @@ impl CoreApi for RealCore {
             .unwrap_or(false)
     }
 
+    fn take_events(&mut self) -> Vec<CoreEvent> {
+        self.drain_events()
+    }
+
     fn take_connection_failure(&mut self) -> Option<ConnectFailure> {
-        self.drain_callbacks()
+        self.failure.take()
     }
 
     fn take_image(&mut self) -> Result<Option<Vec<u8>>, String> {
@@ -802,7 +814,6 @@ impl CoreApi for RealCore {
     }
 
     fn device_info(&mut self) -> DeviceInfo {
-        self.drain_callbacks();
         self.device.clone()
     }
 }
@@ -964,6 +975,7 @@ impl fmt::Display for SessionEvent {
             Self::Ready { version } => write!(f, "ready ({version})"),
             Self::InitFailed { reason } => write!(f, "init failed: {reason}"),
             Self::State(state) => write!(f, "{state:?}"),
+            Self::Core(event) => write!(f, "core: {event:?}"),
             Self::Closed => f.write_str("closed"),
         }
     }
@@ -999,6 +1011,7 @@ mod tests {
         polls: usize,
         failure: Option<ConnectFailure>,
         image: Option<Vec<u8>>,
+        events: Vec<CoreEvent>,
         calls: Calls,
     }
 
@@ -1012,6 +1025,7 @@ mod tests {
                 polls: 0,
                 failure: None,
                 image: None,
+                events: Vec::new(),
                 calls: Calls::default(),
             }
         }
@@ -1059,6 +1073,10 @@ mod tests {
 
         fn take_connection_failure(&mut self) -> Option<ConnectFailure> {
             self.failure.take()
+        }
+
+        fn take_events(&mut self) -> Vec<CoreEvent> {
+            std::mem::take(&mut self.events)
         }
 
         fn take_image(&mut self) -> Result<Option<Vec<u8>>, String> {
@@ -1122,6 +1140,38 @@ mod tests {
             other => panic!("expected Idle, got {other:?}"),
         }
         assert_eq!(session.state(), ConnectState::Idle);
+    }
+
+    #[test]
+    fn core_events_are_forwarded_in_callback_order() {
+        let core = FakeCore {
+            events: vec![
+                CoreEvent::from_message(10001, r#"{"what":"StartUp"}"#),
+                CoreEvent::from_message(20001, r#"{"what":"Stage","details":{"stage":"1-7"}}"#),
+                CoreEvent::from_message(3, r#"{"what":"AllTasksCompleted"}"#),
+            ],
+            ..FakeCore::default()
+        };
+        let session = spawn(core);
+        wait_ready(&session);
+
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while seen.len() < 3 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match session.events().recv_timeout(remaining) {
+                Ok(SessionEvent::Core(event)) => seen.push((event.kind, event.what, event.details)),
+                Ok(_) => continue,
+                Err(error) => panic!("core events did not arrive: {error}"),
+            }
+        }
+
+        assert_eq!(seen[0].0, EventKind::TaskChain);
+        assert_eq!(seen[0].1, "StartUp");
+        assert_eq!(seen[1].0, EventKind::SubTask);
+        assert_eq!(seen[1].1, "Stage");
+        assert_eq!(seen[1].2["stage"], "1-7");
+        assert_eq!(seen[2].0, EventKind::AllTasksCompleted);
     }
 
     #[test]

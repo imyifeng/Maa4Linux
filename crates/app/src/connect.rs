@@ -12,6 +12,7 @@ use maa::{
 use crate::AppError;
 use crate::cli::ConnectArgs;
 use crate::config::Config;
+use crate::events::Printer;
 use crate::paths::{Env, RuntimeLayout};
 use crate::runtime::RuntimeError;
 
@@ -58,8 +59,11 @@ pub fn run(args: ConnectArgs) -> Result<(), AppError> {
         user_dir: layout.user_dir(),
     })));
 
+    let follow = args.follow;
+    let printer = Printer::new(args.json);
+
     let version = wait_for_ready(&session)?;
-    println!("core: {version}");
+    status(follow, format!("core: {version}"));
 
     let ack = session
         .connect(request.clone(), timeout)
@@ -70,28 +74,44 @@ pub fn run(args: ConnectArgs) -> Result<(), AppError> {
         })
     })??;
 
-    println!(
-        "connecting to {} (touch {}, timeout {:?})...",
-        request.address, request.touch_mode, timeout
+    status(
+        follow,
+        format!(
+            "connecting to {} (touch {}, timeout {:?})...",
+            request.address, request.touch_mode, timeout
+        ),
     );
 
-    let device = wait_for_connection(&session)?;
-    println!("connected:  {}", request.address);
-    println!("config:     {}", request.config_name);
-    println!("touch:      {}", request.touch_mode);
+    let device = wait_for_connection(&session, follow.then_some(&printer))?;
+    status(follow, format!("connected:  {}", request.address));
+    status(follow, format!("config:     {}", request.config_name));
+    status(follow, format!("touch:      {}", request.touch_mode));
     if let Some(uuid) = device.uuid {
-        println!("uuid:       {uuid}");
+        status(follow, format!("uuid:       {uuid}"));
     }
     if let Some((width, height)) = device.resolution {
-        println!("resolution: {width}x{height}");
+        status(follow, format!("resolution: {width}x{height}"));
     }
 
     if let Some(path) = args.screencap {
-        save_screenshot(&session, &path)?;
+        save_screenshot(&session, &path, follow)?;
+    }
+
+    if follow {
+        crate::events::follow(&session, &printer).map_err(AppError::Events)?;
     }
 
     session.shutdown();
     Ok(())
+}
+
+/// Status lines go to stderr while following so stdout carries only events.
+fn status(follow: bool, line: impl std::fmt::Display) {
+    if follow {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
+    }
 }
 
 fn wait_for_ready(session: &Session) -> Result<String, AppError> {
@@ -109,7 +129,10 @@ fn wait_for_ready(session: &Session) -> Result<String, AppError> {
     }
 }
 
-fn wait_for_connection(session: &Session) -> Result<maa::DeviceInfo, AppError> {
+fn wait_for_connection(
+    session: &Session,
+    printer: Option<&Printer>,
+) -> Result<maa::DeviceInfo, AppError> {
     loop {
         match session.events().recv() {
             Ok(SessionEvent::State(ConnectState::Connected { device })) => return Ok(device),
@@ -117,6 +140,12 @@ fn wait_for_connection(session: &Session) -> Result<maa::DeviceInfo, AppError> {
                 return Err(AppError::Connect(reason));
             }
             Ok(SessionEvent::State(_)) => continue,
+            Ok(SessionEvent::Core(event)) => {
+                if let Some(printer) = printer {
+                    printer.print(&event).map_err(AppError::Events)?;
+                }
+                continue;
+            }
             Ok(SessionEvent::Closed) | Err(_) => {
                 return Err(AppError::Connect(ConnectFailure::CoreFailed {
                     detail: "the core actor stopped before connecting".to_owned(),
@@ -127,7 +156,7 @@ fn wait_for_connection(session: &Session) -> Result<maa::DeviceInfo, AppError> {
     }
 }
 
-fn save_screenshot(session: &Session, path: &PathBuf) -> Result<(), AppError> {
+fn save_screenshot(session: &Session, path: &PathBuf, follow: bool) -> Result<(), AppError> {
     let reply = session.capture().map_err(|_| {
         AppError::Capture(CaptureError::Core {
             reason: "the core actor stopped".to_owned(),
@@ -150,10 +179,13 @@ fn save_screenshot(session: &Session, path: &PathBuf) -> Result<(), AppError> {
         source,
     })?;
 
-    println!(
-        "screenshot: {} ({width}x{height}, {} bytes)",
-        path.display(),
-        png.len()
+    status(
+        follow,
+        format!(
+            "screenshot: {} ({width}x{height}, {} bytes)",
+            path.display(),
+            png.len()
+        ),
     );
     Ok(())
 }
