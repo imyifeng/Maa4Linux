@@ -10,8 +10,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 mod assistant;
+pub mod events;
 pub mod session;
 
+pub use events::{CoreEvent, EventKind};
 pub use session::{
     CaptureError, ConnectFailure, ConnectRequest, ConnectState, CoreApi, CoreConfig, CoreFactory,
     DeviceInfo, RealCoreFactory, Session, SessionEvent,

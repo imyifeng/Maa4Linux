@@ -1,6 +1,8 @@
 mod cli;
 mod config;
 mod connect;
+mod events;
+mod logs;
 mod paths;
 mod runtime;
 
@@ -80,6 +82,7 @@ fn run(args: Vec<String>) -> Result<(), AppError> {
             Ok(())
         }
         cli::Command::Connect(args) => connect::run(args),
+        cli::Command::Logs(args) => logs::run(args),
     }
 }
 
@@ -113,6 +116,19 @@ enum AppError {
     #[error("captured data is not a valid PNG")]
     InvalidScreenshot,
 
+    #[error("cannot write events: {0}")]
+    Events(#[source] std::io::Error),
+
+    #[error("cannot read log {}: {source}", path.display())]
+    Log {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("log file {} does not exist yet", path.display())]
+    LogMissing { path: PathBuf },
+
     #[error("cannot write screenshot to {}: {source}", path.display())]
     Screenshot {
         path: PathBuf,
@@ -128,12 +144,13 @@ impl AppError {
     fn exit_code(&self) -> u8 {
         match self {
             Self::Cli(_) | Self::Paths(_) | Self::Config { .. } => 2,
-            Self::Runtime(_) | Self::Init(_) => 3,
+            Self::Runtime(_) | Self::Init(_) | Self::Log { .. } | Self::LogMissing { .. } => 3,
             Self::Install(error) => error.exit_code(),
             Self::Connect(_)
             | Self::Capture(_)
             | Self::InvalidScreenshot
             | Self::Screenshot { .. } => 5,
+            Self::Events(_) => 2,
         }
     }
 
@@ -156,6 +173,11 @@ impl AppError {
                 Some("retry; if it persists, check the MaaCore log".to_owned())
             }
             Self::Screenshot { .. } => Some("choose a writable path and retry".to_owned()),
+            Self::Events(_) => Some("check that stdout is writable and retry".to_owned()),
+            Self::LogMissing { .. } => {
+                Some("run the core once (`connect` or `run`) so it creates asst.log".to_owned())
+            }
+            Self::Log { .. } => Some("check that the log file is readable".to_owned()),
             Self::Install(error) => Some(error.next_step()),
         }
     }

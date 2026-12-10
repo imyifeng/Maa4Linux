@@ -1,4 +1,4 @@
-//! Command-line parsing. `runtime info`, `runtime install` and `connect` exist today.
+//! Command-line parsing. `runtime info`, `runtime install`, `connect` and `logs` exist today.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -12,12 +12,14 @@ maa4linux — MaaCore runtime and task CLI
 Usage:
   maa4linux runtime info [--json]
   maa4linux runtime install [--force] [--from <目录|tar.gz>]
-  maa4linux connect [options]
+  maa4linux connect [--follow [--json]] [options]
+  maa4linux logs [-f|--follow] [--json]
 
 Commands:
   runtime info     Show the resolved runtime directory and the MaaCore version
   runtime install  Download and verify a runtime, or take over an existing one
   connect          Connect to a device and optionally save one screenshot
+  logs             Print or follow <data>/user/debug/asst.log
 
 Connect options:
   --address <serial|host:port>   Device address (alias: --serial)
@@ -26,9 +28,15 @@ Connect options:
   --touch-mode <mode>            maatouch, minitouch or adb (default: maatouch)
   --timeout <seconds>            Connect timeout (default: 30)
   --screencap <file>             Save one PNG frame after connecting
+  --follow                       Keep printing core events after connecting
+  --json                         With --follow: one JSON event per line
+
+Log options:
+  -f, --follow    Keep following the log as it grows
+  --json          Print one JSON object per log line
 
 Options:
-  --json          Print one JSON object on a single line (runtime info)
+  --json          One JSON object per line (runtime info, events, logs)
   --force         Reinstall even when the runtime already exists
   --from <path>   Use an existing MAA directory or a local .tar.gz package
   -h, --help      Show this help
@@ -40,6 +48,7 @@ pub enum Command {
     RuntimeInfo { json: bool },
     RuntimeInstall { force: bool, from: Option<String> },
     Connect(ConnectArgs),
+    Logs(LogsArgs),
 }
 
 /// Raw `connect` flags; `None` means "take it from `config.json`".
@@ -51,6 +60,15 @@ pub struct ConnectArgs {
     pub touch_mode: Option<TouchMode>,
     pub timeout: Option<Duration>,
     pub screencap: Option<PathBuf>,
+    pub follow: bool,
+    pub json: bool,
+}
+
+/// `logs` flags.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogsArgs {
+    pub follow: bool,
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +87,10 @@ impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingCommand => {
-                write!(f, "missing command; expected `runtime info`, `runtime install` or `connect`")
+                write!(
+                    f,
+                    "missing command; expected `runtime info`, `runtime install`, `connect` or `logs`"
+                )
             }
             Self::UnknownCommand(command) => write!(f, "unknown command: {command}"),
             Self::UnexpectedArgument(argument) => write!(f, "unexpected argument: {argument}"),
@@ -103,6 +124,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, CliError
         }
         "runtime" => parse_runtime(args),
         "connect" => parse_connect(args),
+        "logs" => parse_logs(args),
         other => Err(CliError::UnknownCommand(other.to_owned())),
     }
 }
@@ -185,29 +207,52 @@ fn parse_connect(args: impl Iterator<Item = String>) -> Result<Command, CliError
             }
             "--timeout" => {
                 let value = take_value(&mut args, &argument)?;
-                let seconds = value.parse::<u64>().ok().filter(|seconds| *seconds > 0).ok_or(
-                    CliError::InvalidValue {
+                let seconds = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|seconds| *seconds > 0)
+                    .ok_or(CliError::InvalidValue {
                         argument: format!("--timeout {value}"),
                         expected: "a positive number of seconds",
-                    },
-                )?;
+                    })?;
                 connect.timeout = Some(Duration::from_secs(seconds));
             }
             "--screencap" => {
                 connect.screencap = Some(PathBuf::from(take_value(&mut args, &argument)?));
             }
+            "--follow" if !connect.follow => connect.follow = true,
+            "--json" if !connect.json => connect.json = true,
             "-h" | "--help" => return Ok(Command::Help),
             _ => return Err(CliError::UnexpectedArgument(argument)),
         }
     }
 
+    if connect.json && !connect.follow {
+        return Err(CliError::InvalidValue {
+            argument: "--json".to_owned(),
+            expected: "only valid together with --follow",
+        });
+    }
+
     Ok(Command::Connect(connect))
 }
 
-fn take_value(
-    args: &mut impl Iterator<Item = String>,
-    argument: &str,
-) -> Result<String, CliError> {
+fn parse_logs(args: impl Iterator<Item = String>) -> Result<Command, CliError> {
+    let mut logs = LogsArgs::default();
+
+    for argument in args {
+        match argument.as_str() {
+            "-f" | "--follow" if !logs.follow => logs.follow = true,
+            "--json" if !logs.json => logs.json = true,
+            "-h" | "--help" => return Ok(Command::Help),
+            _ => return Err(CliError::UnexpectedArgument(argument)),
+        }
+    }
+
+    Ok(Command::Logs(logs))
+}
+
+fn take_value(args: &mut impl Iterator<Item = String>, argument: &str) -> Result<String, CliError> {
     args.next()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| CliError::MissingValue(argument.to_owned()))
@@ -289,6 +334,8 @@ mod tests {
                 touch_mode: Some(TouchMode::Adb),
                 timeout: Some(Duration::from_secs(12)),
                 screencap: Some(PathBuf::from("out.png")),
+                follow: false,
+                json: false,
             }))
         );
     }
@@ -320,6 +367,49 @@ mod tests {
         assert!(matches!(
             parse_args(&["connect", "--timeout", "soon"]),
             Err(CliError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn connect_follow_accepts_json() {
+        assert_eq!(
+            parse_args(&["connect", "--follow", "--json"]),
+            Ok(Command::Connect(ConnectArgs {
+                follow: true,
+                json: true,
+                ..ConnectArgs::default()
+            }))
+        );
+        assert!(matches!(
+            parse_args(&["connect", "--json"]),
+            Err(CliError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn logs_flags_are_parsed() {
+        assert_eq!(
+            parse_args(&["logs"]),
+            Ok(Command::Logs(LogsArgs::default()))
+        );
+        assert_eq!(
+            parse_args(&["logs", "-f"]),
+            Ok(Command::Logs(LogsArgs {
+                follow: true,
+                json: false
+            }))
+        );
+        assert_eq!(
+            parse_args(&["logs", "--follow", "--json"]),
+            Ok(Command::Logs(LogsArgs {
+                follow: true,
+                json: true
+            }))
+        );
+        assert_eq!(parse_args(&["logs", "--help"]), Ok(Command::Help));
+        assert!(matches!(
+            parse_args(&["logs", "--follow", "--follow"]),
+            Err(CliError::UnexpectedArgument(_))
         ));
     }
 
