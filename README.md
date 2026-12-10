@@ -51,7 +51,7 @@ export MAA4LINUX_DATA_DIR=$PWD/.dev/e2e
 .dev/target/debug/maa4linux runtime install
 .dev/target/debug/maa4linux runtime info
 .dev/target/debug/maa4linux connect --address emulator-5554 --screencap .dev/e2e/connect.png
-.dev/target/debug/maa4linux run --task StartUp
+.dev/target/debug/maa4linux run --task StartUp --address emulator-5554
 ```
 
 ## 数据目录布局
