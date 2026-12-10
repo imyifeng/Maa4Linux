@@ -6,8 +6,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+
+pub use maa::TouchMode;
 
 /// Top-level configuration.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -35,6 +38,8 @@ pub struct ConnectionConfig {
     /// MaaCore connection profile name (`AsstConnect`'s `config` argument).
     pub config_name: String,
     pub touch_mode: TouchMode,
+    /// How long `maa4linux connect` waits before giving up.
+    pub timeout: Duration,
     pub extra: Map<String, Value>,
 }
 
@@ -45,44 +50,23 @@ impl Default for ConnectionConfig {
             address: "127.0.0.1:5555".to_owned(),
             config_name: "General".to_owned(),
             touch_mode: TouchMode::default(),
+            timeout: Duration::from_secs(30),
             extra: Map::new(),
         }
     }
 }
 
-/// Touch backend passed to `AsstSetInstanceOption`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TouchMode {
-    #[default]
-    Maatouch,
-    Minitouch,
-    Adb,
-}
-
-impl TouchMode {
-    // Consumed by the connect command (next slice) when calling
-    // `AsstSetInstanceOption`.
-    #[allow(dead_code)]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Maatouch => "maatouch",
-            Self::Minitouch => "minitouch",
-            Self::Adb => "adb",
-        }
-    }
-
-    fn parse(field: &str, value: &Value) -> Result<Self, ConfigError> {
-        let raw = expect_string(field, value)?;
-        match raw {
-            "maatouch" => Ok(Self::Maatouch),
-            "minitouch" => Ok(Self::Minitouch),
-            "adb" => Ok(Self::Adb),
-            _ => Err(ConfigError::invalid(
-                field,
-                r#"one of "maatouch", "minitouch", "adb""#,
-                value,
-            )),
-        }
+fn parse_touch_mode(field: &str, value: &Value) -> Result<TouchMode, ConfigError> {
+    let raw = expect_string(field, value)?;
+    match raw {
+        "maatouch" => Ok(TouchMode::Maatouch),
+        "minitouch" => Ok(TouchMode::Minitouch),
+        "adb" => Ok(TouchMode::Adb),
+        _ => Err(ConfigError::invalid(
+            field,
+            r#"one of "maatouch", "minitouch", "adb""#,
+            value,
+        )),
     }
 }
 
@@ -208,7 +192,24 @@ impl ConnectionConfig {
                     connection.config_name = expect_string("connection.config", value)?.to_owned()
                 }
                 "touch_mode" => {
-                    connection.touch_mode = TouchMode::parse("connection.touch_mode", value)?
+                    connection.touch_mode = parse_touch_mode("connection.touch_mode", value)?
+                }
+                "timeout_seconds" => {
+                    let seconds = value.as_u64().ok_or_else(|| {
+                        ConfigError::invalid(
+                            "connection.timeout_seconds",
+                            "a positive integer",
+                            value,
+                        )
+                    })?;
+                    if seconds == 0 {
+                        return Err(ConfigError::invalid(
+                            "connection.timeout_seconds",
+                            "a positive integer",
+                            value,
+                        ));
+                    }
+                    connection.timeout = Duration::from_secs(seconds);
                 }
                 other => {
                     connection.extra.insert(other.to_owned(), value.clone());
@@ -317,6 +318,7 @@ mod tests {
         assert_eq!(config.connection.address, "127.0.0.1:5555");
         assert_eq!(config.connection.config_name, "General");
         assert_eq!(config.connection.touch_mode, TouchMode::Maatouch);
+        assert_eq!(config.connection.timeout, Duration::from_secs(30));
         assert!(config.tasks.is_empty());
     }
 
@@ -337,7 +339,8 @@ mod tests {
                     "adb_path": "/usr/bin/adb",
                     "address": "emulator-5554",
                     "config": "General",
-                    "touch_mode": "minitouch"
+                    "touch_mode": "minitouch",
+                    "timeout_seconds": 12
                 },
                 "tasks": [
                     {"type": "StartUp", "params": {"client_type": "Official"}},
@@ -351,6 +354,7 @@ mod tests {
         assert_eq!(config.connection.adb_path, "/usr/bin/adb");
         assert_eq!(config.connection.address, "emulator-5554");
         assert_eq!(config.connection.touch_mode, TouchMode::Minitouch);
+        assert_eq!(config.connection.timeout, Duration::from_secs(12));
         assert_eq!(config.tasks.len(), 2);
         assert_eq!(config.tasks[1].task_type, "Fight");
         assert_eq!(config.tasks[1].params["stage"], "1-7");
@@ -396,6 +400,21 @@ mod tests {
         assert!(message.contains("connection.adb_path"), "{message}");
         assert!(message.contains("expected a string"), "{message}");
         assert!(message.contains("got number 42"), "{message}");
+    }
+
+    #[test]
+    fn invalid_timeout_is_rejected() {
+        for json in [
+            r#"{"connection":{"timeout_seconds":0}}"#,
+            r#"{"connection":{"timeout_seconds":-1}}"#,
+            r#"{"connection":{"timeout_seconds":"30"}}"#,
+        ] {
+            let error = Config::parse(json).expect_err("invalid timeout must fail");
+            assert!(
+                error.to_string().contains("connection.timeout_seconds"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

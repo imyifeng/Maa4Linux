@@ -10,6 +10,7 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/imyifeng/Maa4Linux"
 
 [workspace.dependencies]
+crossbeam-channel = "0.5"
 maa-sys = { git = "https://github.com/MaaAssistantArknights/maa-cli", rev = "0a2b85d7" }
 serde_json = "1"
 tempfile = "3"
