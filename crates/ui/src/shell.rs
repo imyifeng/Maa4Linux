@@ -633,6 +633,7 @@ impl Shell {
             theme.color(Token::TabInactiveText)
         };
         let accent = theme.color(Token::Accent);
+        let hover_text = tab_hover_text(active, text, accent);
 
         div()
             .id(tab.element_id())
@@ -645,7 +646,7 @@ impl Shell {
             .text_color(text)
             .text_sm()
             .cursor_pointer()
-            .hover(move |style| style.text_color(accent))
+            .hover(move |style| style.text_color(hover_text))
             .child(SharedString::from(ui_kit::t!(tab.label_key())))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.tab != tab {
@@ -1530,6 +1531,12 @@ fn one_key_page(theme: &UiTheme) -> AnyElement {
         .into_any_element()
 }
 
+fn tab_hover_text(active: bool, text: gpui::Hsla, accent: gpui::Hsla) -> gpui::Hsla {
+    // Keep the active tab's label readable while the pointer is over it:
+    // accent-on-accent would make the text disappear.
+    if active { text } else { accent }
+}
+
 fn coming_page(
     theme: &UiTheme,
     title_key: &'static str,
@@ -1565,4 +1572,24 @@ fn coming_page(
                 .child(SharedString::from(ui_kit::t!(desc_key))),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Hsla, rgb};
+
+    #[test]
+    fn active_tab_hover_keeps_its_text_color() {
+        let text = Hsla::from(rgb(0xFFFFFF));
+        let accent = Hsla::from(rgb(0x326CF3));
+        assert_eq!(tab_hover_text(true, text, accent), text);
+    }
+
+    #[test]
+    fn inactive_tab_hover_uses_the_accent() {
+        let text = Hsla::from(rgb(0x000000));
+        let accent = Hsla::from(rgb(0x326CF3));
+        assert_eq!(tab_hover_text(false, text, accent), accent);
+    }
 }
