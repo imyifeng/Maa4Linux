@@ -13,11 +13,12 @@ use gpui::{
     div, prelude::*, px, size,
 };
 use maa::TouchMode;
+use maa4linux::autostart;
 use maa4linux::config::{Config, DEFAULT_DEBOUNCE, ThemeMode};
 use maa4linux::connect::{self, ConnectionReport, RUNTIME_INSTALL_COMMAND};
 use maa4linux::paths::{Env, RuntimeLayout};
 use maa4linux::runtime::{self, RealCoreLoader};
-use ui_kit::widgets::{Input, InputEvent, InputState, Root};
+use ui_kit::widgets::{Disableable, Input, InputEvent, InputState, Root, Switch};
 use ui_kit::{Token, UI_FONT_FAMILY, UiTheme};
 
 use crate::controller::{self, RuntimeGate};
@@ -136,6 +137,10 @@ struct Shell {
     probe: ProbeState,
     probe_job: Option<ProbeJob>,
 
+    autostart_path: Option<PathBuf>,
+    autostart_enabled: bool,
+    autostart_error: Option<String>,
+
     copied_command: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -204,6 +209,9 @@ impl Shell {
             .clone()
             .map(|path| maa4linux::config::ConfigWriter::spawn(path, DEFAULT_DEBOUNCE));
 
+        let autostart_path = autostart::path_for(&env).ok();
+        let autostart_enabled = autostart_path.as_deref().is_some_and(autostart::is_enabled);
+
         // Opening the GUI is the upgrade point: a v1 file is migrated in
         // memory on load, and this immediate write persists it as v2. Unknown
         // fields round-trip unchanged.
@@ -229,6 +237,9 @@ impl Shell {
             detected: None,
             probe: ProbeState::Idle,
             probe_job: None,
+            autostart_path,
+            autostart_enabled,
+            autostart_error: None,
             copied_command: false,
             _subscriptions: vec![adb_subscription, address_subscription],
         }
@@ -419,6 +430,35 @@ impl Shell {
         cx.refresh_windows();
         if let (Some(writer), Some(config)) = (&self.writer, &self.config) {
             writer.save_now(config.clone());
+        }
+        cx.notify();
+    }
+
+    fn set_autostart(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Some(path) = self.autostart_path.clone() else {
+            self.autostart_error = Some(ui_kit::t!("settings.startup.unavailable"));
+            cx.notify();
+            return;
+        };
+
+        let outcome = if enabled {
+            std::env::current_exe()
+                .map_err(|error| error.to_string())
+                .and_then(|executable| {
+                    autostart::enable(&path, &executable).map_err(|error| error.to_string())
+                })
+        } else {
+            autostart::disable(&path).map_err(|error| error.to_string())
+        };
+
+        match outcome {
+            Ok(()) => {
+                self.autostart_enabled = enabled;
+                self.autostart_error = None;
+            }
+            Err(error) => {
+                self.autostart_error = Some(ui_kit::t!("settings.startup.error", error));
+            }
         }
         cx.notify();
     }
@@ -726,12 +766,57 @@ impl Shell {
         sections.push(appearance.into_any_element());
 
         let mut startup = settings_card(theme, "settings.startup", "settings.startup.desc");
+        let autostart_file = self
+            .autostart_path
+            .as_ref()
+            .map(|path| path.display().to_string());
+        let autostart_label = match &autostart_file {
+            Some(path) => ui_kit::t!("settings.startup.file", path.clone()),
+            None => ui_kit::t!("settings.startup.unavailable"),
+        };
         startup = startup.child(
             div()
-                .text_xs()
-                .text_color(tertiary)
-                .child(SharedString::from(ui_kit::t!("settings.startup.pending"))),
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.color(Token::TextPrimary))
+                                .child(SharedString::from(ui_kit::t!(
+                                    "settings.startup.autostart"
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(tertiary)
+                                .child(SharedString::from(autostart_label)),
+                        ),
+                )
+                .child(
+                    Switch::new("autostart-switch")
+                        .checked(self.autostart_enabled)
+                        .disabled(self.autostart_path.is_none())
+                        .on_change(
+                            cx.listener(|this, enabled, _, cx| this.set_autostart(*enabled, cx)),
+                        ),
+                ),
         );
+        if let Some(error) = &self.autostart_error {
+            startup = startup.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.color(Token::Error))
+                    .child(SharedString::from(error.clone())),
+            );
+        }
         sections.push(startup.into_any_element());
 
         sections.push(self.runtime_section(theme, cx));

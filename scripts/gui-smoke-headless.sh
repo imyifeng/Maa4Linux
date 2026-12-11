@@ -63,7 +63,8 @@ fi
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/maa4linux-gui-smoke.XXXXXX")"
 RUNTIME="$TMP/runtime"
 DATA="$TMP/data"
-mkdir -p "$RUNTIME" "$DATA" "$OUT"
+CONFIG="$TMP/config"
+mkdir -p "$RUNTIME" "$DATA" "$CONFIG" "$OUT"
 chmod 700 "$RUNTIME"
 : >"$OUT/shot.png"
 
@@ -85,6 +86,7 @@ cleanup() {
 trap cleanup EXIT
 
 export XDG_RUNTIME_DIR="$RUNTIME"
+export XDG_CONFIG_HOME="$CONFIG"
 export XDG_CURRENT_DESKTOP=KDE
 export MAA4LINUX_DATA_DIR="$DATA"
 # Keep the nested session away from the user's input method and display.
