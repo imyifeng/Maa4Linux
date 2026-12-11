@@ -97,14 +97,14 @@ fn malformed_json_exits_2() {
 #[test]
 fn unsupported_schema_version_exits_2() {
     let env = TestEnv::new();
-    env.write_config(r#"{"version":2}"#);
+    env.write_config(r#"{"version":3}"#);
 
     let output = run(env.command().args(["runtime", "info"]));
 
     assert_eq!(output.status.code(), Some(2));
     let message = stderr(&output);
     assert!(message.contains("version"), "{message}");
-    assert!(message.contains("the integer 1"), "{message}");
+    assert!(message.contains("the integer 1 or 2"), "{message}");
 }
 
 #[test]
