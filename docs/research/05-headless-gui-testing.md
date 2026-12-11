@@ -90,6 +90,29 @@ WAYLAND_DISPLAY=wayland-1 grim shot.png
 - `wtype` 只能发键盘；指针注入需要 `wlrctl`（AUR）或 `ydotool`（uinput/root）；
 - 对 KWin 的 `app_id`、CSD、IME 行为不如方案一贴近真实 KDE。
 
+## 方案四：labwc headless（Wayland 自动输入更完整，需要安装）
+
+labwc 是 **openbox 风格的 Wayland stacking compositor**，不是 openbox 这个 X11 WM 的
+直接继任者，不能替换方案二里的 openbox。但它基于 wlroots，源码里明确启用了：
+
+- `WLR_BACKENDS=headless` 与虚拟输出（`VirtualOutputAdd` / `HEADLESS-X`）；
+- `wlr_screencopy_v1`，所以 `grim` 可用；
+- `zwlr_virtual_pointer_v1` 与 `zwlr_virtual_keyboard_v1`，所以 `wtype` 可发键盘，
+  指针可由 `wlrctl`（AUR）或自写的小客户端注入。
+
+```bash
+sudo pacman -S --needed labwc grim wtype
+WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 labwc --socket wayland-test &
+WAYLAND_DISPLAY=wayland-test wlr-randr --output HEADLESS-1 --custom-mode 1280x720
+WAYLAND_DISPLAY=wayland-test ./.dev/target/debug/maa4linux-gui &
+WAYLAND_DISPLAY=wayland-test grim shot.png
+WAYLAND_DISPLAY=wayland-test wtype 'hello'
+```
+
+注意输出名以 `wlr-randr` 实际列出的为准；`wlrctl` 不在 Arch 官方仓库，需要 AUR 或
+源码构建。labwc 测的是 wlroots 行为，不是 KWin；KDE 的 `app_id`、CSD、KWin 规则仍应
+用方案一复核。
+
 ## 建议
 
 - **agent 默认**：方案一（零安装、无感、截图够用）。
