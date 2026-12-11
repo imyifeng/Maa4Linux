@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Maa4Linux
+GenericName=Arknights Assistant
+GenericName[zh_CN]=明日方舟助手
+Comment=Linux desktop client for MaaAssistantArknights
+Comment[zh_CN]=MaaAssistantArknights 的 Linux 原生客户端
+Exec=maa4linux-gui
+Icon=maa4linux
+Terminal=false
+Categories=Utility;Game;
+StartupNotify=true
+StartupWMClass=maa4linux
+Keywords=arknights;maa;assistant;
