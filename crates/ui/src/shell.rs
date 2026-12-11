@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, Hsla, IntoElement,
@@ -13,7 +13,8 @@ use gpui::{
     div, prelude::*, px, size,
 };
 use maa::{
-    CLIENT_TYPES, DroneUse, FightParams, InfrastMode, StartUpParams, TaskSpec, TaskType, TouchMode,
+    CLIENT_TYPES, ConnectState, CoreConfig, DroneUse, FightParams, InfrastMode, RealCoreFactory,
+    Session, SessionEvent, StartUpParams, TaskSpec, TaskType, TouchMode,
 };
 use maa4linux::autostart;
 use maa4linux::config::{Config, DEFAULT_DEBOUNCE, TaskConfig, ThemeMode};
@@ -116,6 +117,14 @@ struct ProbeJob {
     join: Option<JoinHandle<()>>,
 }
 
+/// Results from work a background thread did on behalf of the run controls.
+enum RunSignal {
+    ConnectRejected(String),
+    RunStarted(Vec<i32>),
+    RunRejected(String),
+    StopRejected(String),
+}
+
 struct Shell {
     decorations: Decorations,
     tab: Tab,
@@ -143,6 +152,19 @@ struct Shell {
 
     probe: ProbeState,
     probe_job: Option<ProbeJob>,
+
+    /// One long-lived actor for the run controls; the connection test keeps
+    /// spawning a transient one so it cannot disturb a run.
+    session: Option<Session>,
+    session_ready: bool,
+    /// Bumped whenever a session is dropped, so its event pump stops.
+    session_generation: u64,
+    signals: crossbeam_channel::Sender<RunSignal>,
+    signal_rx: crossbeam_channel::Receiver<RunSignal>,
+    run: controller::RunReducer,
+    /// The card whose parameters blocked the last start attempt.
+    invalid_card: Option<TaskType>,
+    start_error: Option<controller::StartError>,
 
     autostart_path: Option<PathBuf>,
     autostart_enabled: bool,
@@ -276,6 +298,8 @@ impl Shell {
             writer.save_now(config.clone());
         }
 
+        let (signals, signal_rx) = crossbeam_channel::unbounded();
+
         Self {
             decorations,
             tab: Tab::OneKey,
@@ -299,6 +323,14 @@ impl Shell {
             detected: None,
             probe: ProbeState::Idle,
             probe_job: None,
+            session: None,
+            session_ready: false,
+            session_generation: 0,
+            signals,
+            signal_rx,
+            run: controller::RunReducer::new(),
+            invalid_card: None,
+            start_error: None,
             autostart_path,
             autostart_enabled,
             autostart_error: None,
@@ -435,6 +467,9 @@ impl Shell {
     }
 
     fn toggle_expanded(&mut self, kind: TaskType, cx: &mut Context<Self>) {
+        if self.run.is_locked() {
+            return;
+        }
         self.expanded = if self.expanded == Some(kind) {
             None
         } else {
@@ -454,6 +489,9 @@ impl Shell {
     /// Rewrite one card's params while keeping keys this client does not
     /// manage, then persist. Returns false when the card is missing.
     fn edit_task(&mut self, kind: TaskType, edit: impl FnOnce(&mut TaskSpec)) -> bool {
+        if self.run.is_locked() {
+            return false;
+        }
         let Some(task) = self.task_mut(kind) else {
             return false;
         };
@@ -462,10 +500,15 @@ impl Shell {
         edit(&mut spec);
         task.params = spec.merge_params(&old);
         self.schedule_save();
+        self.invalid_card = None;
+        self.start_error = None;
         true
     }
 
     fn set_enabled(&mut self, kind: TaskType, enabled: bool, cx: &mut Context<Self>) {
+        if self.run.is_locked() {
+            return;
+        }
         let Some(task) = self.task_mut(kind) else {
             return;
         };
@@ -474,6 +517,8 @@ impl Shell {
         }
         task.enabled = enabled;
         self.schedule_save();
+        self.invalid_card = None;
+        self.start_error = None;
         cx.notify();
     }
 
@@ -617,6 +662,9 @@ impl Shell {
     }
 
     fn move_task(&mut self, from: TaskType, to: TaskType, cx: &mut Context<Self>) {
+        if self.run.is_locked() {
+            return;
+        }
         let Some(config) = self.config.as_mut() else {
             return;
         };
@@ -838,8 +886,301 @@ impl Shell {
         }
     }
 
+    // --- run controls ---------------------------------------------------
+
+    fn start_run(&mut self, cx: &mut Context<Self>) {
+        let runtime_ready = matches!(self.runtime, Some(RuntimeGate::Ready { .. }));
+        let address = self.address_input.read(cx).value().trim().to_owned();
+        let plan = self
+            .config
+            .as_ref()
+            .map(|config| controller::QueuePlan::from_tasks(&config.tasks))
+            .unwrap_or_default();
+
+        self.start_error = None;
+        let input = controller::StartInput {
+            runtime_ready,
+            address: &address,
+            plan,
+        };
+        match self.run.start(input) {
+            Ok(command) => {
+                self.invalid_card = None;
+                self.execute(command, cx);
+            }
+            Err(error) => {
+                self.invalid_card = match &error {
+                    controller::StartError::InvalidTask { task, .. } => Some(*task),
+                    _ => None,
+                };
+                if self.invalid_card.is_some() {
+                    self.expanded = self.invalid_card;
+                }
+                self.start_error = Some(error);
+            }
+        }
+        cx.notify();
+    }
+
+    fn stop_run(&mut self, cx: &mut Context<Self>) {
+        if let Some(command) = self.run.request_stop(Instant::now()) {
+            self.execute(command, cx);
+        }
+        cx.notify();
+    }
+
+    fn execute(&mut self, command: controller::RunCommand, cx: &mut Context<Self>) {
+        match command {
+            controller::RunCommand::Connect => {
+                if self.session.is_none() {
+                    self.open_session(cx);
+                }
+                if self.session_ready {
+                    self.send_connect(cx);
+                }
+            }
+            controller::RunCommand::Run(tasks) => self.send_run(tasks),
+            controller::RunCommand::Stop => self.send_stop(cx),
+        }
+        cx.notify();
+    }
+    fn open_session(&mut self, cx: &mut Context<Self>) {
+        let (Some(config), Some(layout)) = (self.config.clone(), self.layout.clone()) else {
+            self.run
+                .init_failed(ui_kit::t!("queue.error.runtime_missing"));
+            return;
+        };
+        let (Some(lib_path), Some(resource_root)) = (layout.core_lib(), layout.resource_root())
+        else {
+            self.run
+                .init_failed(ui_kit::t!("queue.error.runtime_missing"));
+            return;
+        };
+        let resource_parent = resource_root
+            .parent()
+            .unwrap_or(&layout.runtime_root)
+            .to_path_buf();
+
+        self.session = Some(Session::spawn(Box::new(RealCoreFactory::new(CoreConfig {
+            lib_path,
+            resource_parent,
+            user_dir: layout.user_dir(),
+            cpu_ocr: config.core.cpu_ocr,
+            kill_adb_on_exit: config.connection.kill_adb_on_exit,
+        }))));
+        self.session_ready = false;
+        self.session_generation += 1;
+        self.spawn_event_pump(cx);
+    }
+
+    fn spawn_event_pump(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let events = session.events().clone();
+        let signals = self.signal_rx.clone();
+        let generation = self.session_generation;
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROBE_POLL).await;
+                let mut keep_going = true;
+                let updated = this.update(cx, |this, cx| {
+                    if this.session_generation != generation || this.session.is_none() {
+                        keep_going = false;
+                        return;
+                    }
+                    this.drain_session_events(&events, &signals, cx);
+                });
+                if updated.is_err() || !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn drain_session_events(
+        &mut self,
+        events: &crossbeam_channel::Receiver<SessionEvent>,
+        signals: &crossbeam_channel::Receiver<RunSignal>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        // Acknowledgements first: they carry the task ids the core events are
+        // mapped against.
+        while let Ok(signal) = signals.try_recv() {
+            changed = true;
+            match signal {
+                RunSignal::ConnectRejected(reason) => self.run.connect_failed(reason),
+                RunSignal::RunStarted(ids) => self.run.run_started(ids),
+                RunSignal::RunRejected(reason) => self.run.run_rejected(reason),
+                RunSignal::StopRejected(reason) => self.run.stop_rejected(reason),
+            }
+        }
+
+        for _ in 0..64 {
+            let Ok(event) = events.try_recv() else {
+                break;
+            };
+            changed = true;
+            match event {
+                SessionEvent::Ready { .. } => {
+                    self.session_ready = true;
+                    if self.run.state() == controller::RunState::Connecting {
+                        self.send_connect(cx);
+                    }
+                }
+                SessionEvent::InitFailed { reason } => {
+                    self.run.init_failed(reason);
+                    self.drop_session();
+                }
+                SessionEvent::State(ConnectState::Connected { .. }) => {
+                    if let Some(command) = self.run.connected() {
+                        self.execute(command, cx);
+                    }
+                }
+                SessionEvent::State(ConnectState::Failed { reason }) => {
+                    self.run.connect_failed(reason.to_string());
+                }
+                SessionEvent::State(_) => {}
+                SessionEvent::Core(event) => self.run.core_event(&event),
+                SessionEvent::Run(outcome) => self.run.outcome(outcome),
+                SessionEvent::Closed => {
+                    self.session = None;
+                    self.session_ready = false;
+                    self.session_generation += 1;
+                    self.run.session_closed();
+                }
+            }
+        }
+
+        if self.run.poll_stop_timeout(Instant::now()).is_some() {
+            changed = true;
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Forget a session whose actor already stopped.
+    fn drop_session(&mut self) {
+        self.session = None;
+        self.session_ready = false;
+        self.session_generation += 1;
+    }
+
+    /// Tear the actor down without blocking the UI thread.
+    fn abort_session(&mut self) {
+        self.session_ready = false;
+        self.session_generation += 1;
+        if let Some(mut session) = self.session.take() {
+            std::thread::spawn(move || session.shutdown());
+        }
+    }
+
+    /// Rebuild the actor after a stop that never finished.
+    fn recover_session(&mut self, cx: &mut Context<Self>) {
+        self.abort_session();
+        self.run.recover();
+        cx.notify();
+    }
+
+    fn send_connect(&mut self, cx: &mut Context<Self>) {
+        let Some(config) = self.config.clone() else {
+            self.run
+                .init_failed(ui_kit::t!("queue.error.runtime_missing"));
+            return;
+        };
+        let Some(session) = &self.session else {
+            self.run.session_closed();
+            return;
+        };
+
+        let mut form = config.connection.clone();
+        form.adb_path = self.adb_input.read(cx).value().trim().to_owned();
+        form.address = self.address_input.read(cx).value().trim().to_owned();
+        let request = form.connect_request();
+
+        match session.connect(request, config.connection.timeout) {
+            Ok(ack) => {
+                let signals = self.signals.clone();
+                std::thread::spawn(move || {
+                    if let Ok(Err(failure)) = ack.recv() {
+                        let _ = signals.send(RunSignal::ConnectRejected(failure.to_string()));
+                    }
+                });
+            }
+            Err(_) => self
+                .run
+                .init_failed(ui_kit::t!("queue.error.session_closed")),
+        }
+    }
+
+    fn send_run(&mut self, tasks: Vec<TaskSpec>) {
+        let Some(session) = &self.session else {
+            self.run
+                .run_rejected(ui_kit::t!("queue.error.session_closed"));
+            return;
+        };
+        match session.run(tasks) {
+            Ok(ack) => {
+                let signals = self.signals.clone();
+                std::thread::spawn(move || match ack.recv() {
+                    Ok(Ok(started)) => {
+                        let _ = signals.send(RunSignal::RunStarted(started.task_ids));
+                    }
+                    Ok(Err(error)) => {
+                        let _ = signals.send(RunSignal::RunRejected(error.to_string()));
+                    }
+                    Err(_) => {
+                        let _ = signals.send(RunSignal::RunRejected(ui_kit::t!(
+                            "queue.error.session_closed"
+                        )));
+                    }
+                });
+            }
+            Err(_) => self
+                .run
+                .run_rejected(ui_kit::t!("queue.error.session_closed")),
+        }
+    }
+
+    fn send_stop(&mut self, _cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            self.run.session_closed();
+            return;
+        };
+        let connecting = matches!(session.state(), ConnectState::Connecting { .. });
+        if connecting {
+            // `AsstStop` only stops a task chain; the only way to abort a
+            // connection attempt is to drop the actor.
+            self.abort_session();
+            self.run.session_closed();
+            return;
+        }
+        match session.stop() {
+            Ok(ack) => {
+                let signals = self.signals.clone();
+                std::thread::spawn(move || {
+                    if let Ok(Err(error)) = ack.recv() {
+                        let _ = signals.send(RunSignal::StopRejected(error.to_string()));
+                    }
+                });
+            }
+            Err(_) => self
+                .run
+                .stop_rejected(ui_kit::t!("queue.error.session_closed")),
+        }
+    }
+
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_probe();
+        self.session_generation += 1;
+        if let Some(mut session) = self.session.take() {
+            session.shutdown();
+        }
         if let Some(writer) = &self.writer
             && let Err(error) = writer.flush()
         {
@@ -1024,15 +1365,74 @@ impl Shell {
             }
         };
 
+        let state = self.run.state();
+        let status = run_status_text(&self.run);
+        let locked = self.run.is_locked();
+
+        let message = self
+            .start_error
+            .as_ref()
+            .map(start_error_text)
+            .or_else(|| self.run.notice().map(run_notice_text));
+
+        let can_stop = matches!(
+            state,
+            controller::RunState::Connecting | controller::RunState::Running
+        );
+        let stop = div()
+            .id("queue-stop")
+            .px_4()
+            .py_1()
+            .rounded_md()
+            .bg(theme.color(Token::PanelBg))
+            .text_sm()
+            .text_color(if can_stop {
+                theme.color(Token::TextPrimary)
+            } else {
+                theme.color(Token::TextTertiary)
+            })
+            .when(can_stop, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(theme.color(Token::TitlebarButtonHover)))
+                    .on_click(cx.listener(|this, _, _, cx| this.stop_run(cx)))
+            })
+            .child(SharedString::from(ui_kit::t!("queue.stop")));
+
+        let can_start = state == controller::RunState::Idle && !locked;
         let start = div()
             .id("queue-start")
             .px_4()
             .py_1()
             .rounded_md()
-            .bg(theme.color(Token::Border))
-            .text_color(theme.color(Token::TextTertiary))
+            .bg(if can_start {
+                theme.color(Token::Accent)
+            } else {
+                theme.color(Token::Border)
+            })
+            .text_color(if can_start {
+                theme.color(Token::TabActiveText)
+            } else {
+                theme.color(Token::TextTertiary)
+            })
             .text_sm()
+            .when(can_start, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(theme.color(Token::AccentHover)))
+                    .on_click(cx.listener(|this, _, _, cx| this.start_run(cx)))
+            })
             .child(SharedString::from(ui_kit::t!("queue.start")));
+
+        let rebuild = div()
+            .id("queue-rebuild")
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .text_xs()
+            .text_color(theme.color(Token::Error))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.color(Token::TitlebarButtonHover)))
+            .on_click(cx.listener(|this, _, _, cx| this.recover_session(cx)))
+            .child(SharedString::from(ui_kit::t!("queue.rebuild")));
 
         div()
             .size_full()
@@ -1074,16 +1474,57 @@ impl Shell {
                 div()
                     .flex_none()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
+                    .flex_col()
+                    .gap_2()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.color(Token::TextTertiary))
-                            .child(SharedString::from(pending)),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme.color(Token::TextPrimary))
+                                            .child(SharedString::from(status)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.color(Token::TextTertiary))
+                                            .child(SharedString::from(pending)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(state.is_active(), |this| this.child(stop))
+                                    .child(start),
+                            ),
                     )
-                    .child(start),
+                    .when_some(message, |this, message| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(theme.color(Token::Error))
+                                        .child(SharedString::from(message)),
+                                )
+                                .when(self.run.needs_recovery(), |this| this.child(rebuild)),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -1094,6 +1535,8 @@ impl Shell {
         };
         let spec = TaskSpec::from_params(kind, &task.params);
         let enabled = task.enabled;
+        let locked = self.run.is_locked();
+        let invalid = self.invalid_card == Some(kind);
         let expanded = self.expanded == Some(kind);
         let hover_bg = theme.color(Token::TitlebarButtonHover);
         let gear = if expanded { "\u{25be}" } else { "\u{2699}" };
@@ -1137,6 +1580,7 @@ impl Shell {
             .child(queue_switch(
                 format!("queue-switch-{}", kind.as_str()),
                 enabled,
+                locked,
                 theme,
                 cx.listener(move |this, _, _, cx| this.set_enabled(kind, !enabled, cx)),
             ))
@@ -1149,22 +1593,29 @@ impl Shell {
                     .rounded_md()
                     .text_sm()
                     .text_color(theme.color(Token::TextTertiary))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover_bg))
-                    .child(SharedString::from(gear))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(kind, cx))),
+                    .when(!locked, |this| {
+                        this.cursor_pointer()
+                            .hover(move |style| style.bg(hover_bg))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.toggle_expanded(kind, cx)),
+                            )
+                    })
+                    .child(SharedString::from(gear)),
             );
 
         let ghost_label = SharedString::from(ui_kit::t!(card_name_key(kind)));
         let ghost_bg = theme.color(Token::CardBg);
         let ghost_text = theme.color(Token::TextPrimary);
-        let header = header.on_drag(kind, move |_, _, _, cx| {
-            cx.new(|_| DragGhost {
-                label: ghost_label.clone(),
-                bg: ghost_bg,
-                text: ghost_text,
-            })
-        });
+        let mut header = header;
+        if !locked {
+            header = header.on_drag(kind, move |_, _, _, cx| {
+                cx.new(|_| DragGhost {
+                    label: ghost_label.clone(),
+                    bg: ghost_bg,
+                    text: ghost_text,
+                })
+            });
+        }
 
         let mut card = div()
             .id(SharedString::from(format!("queue-card-{}", kind.as_str())))
@@ -1172,16 +1623,22 @@ impl Shell {
             .flex_none()
             .bg(theme.color(Token::CardBg))
             .border_1()
-            .border_color(theme.color(Token::Border))
+            .border_color(if invalid {
+                theme.color(Token::Error)
+            } else {
+                theme.color(Token::Border)
+            })
             .rounded_lg()
             .p_3()
             .flex()
             .flex_col()
             .gap_2()
-            .child(header)
-            .on_drop(
+            .child(header);
+        if !locked {
+            card = card.on_drop(
                 cx.listener(move |this, from: &TaskType, _, cx| this.move_task(*from, kind, cx)),
             );
+        }
 
         if expanded {
             card = card.child(self.queue_card_body(kind, &spec, theme, cx));
@@ -1216,6 +1673,7 @@ impl Shell {
         theme: &UiTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let locked = self.run.is_locked();
         let mut rows: Vec<AnyElement> = vec![field_label(theme, "queue.params.client_type")];
         let mut clients = div().flex().flex_wrap().gap_1();
         for client in CLIENT_TYPES {
@@ -1231,6 +1689,7 @@ impl Shell {
         rows.push(
             Checkbox::new("queue-startup-start-game")
                 .checked(params.start_game_enabled)
+                .disabled(locked)
                 .label(SharedString::from(ui_kit::t!("queue.params.start_game")))
                 .on_change(
                     cx.listener(|this, checked: &bool, _, cx| this.set_start_game(*checked, cx)),
@@ -1254,10 +1713,14 @@ impl Shell {
         let times_on = params.times.is_some();
         let medicine_on = params.medicine > 0;
         let stone_on = params.stone > 0;
+        let locked = self.run.is_locked();
 
         let mut rows: Vec<AnyElement> = vec![
             field_label(theme, "queue.params.stage"),
-            Input::new(&self.stage_input).w_full().into_any_element(),
+            Input::new(&self.stage_input)
+                .w_full()
+                .disabled(locked)
+                .into_any_element(),
             div()
                 .flex()
                 .items_center()
@@ -1265,13 +1728,18 @@ impl Shell {
                 .child(
                     Checkbox::new("queue-fight-times")
                         .checked(times_on)
+                        .disabled(locked)
                         .label(SharedString::from(ui_kit::t!("queue.params.times")))
                         .on_change(cx.listener(|this, checked: &bool, window, cx| {
                             this.set_times_enabled(*checked, window, cx)
                         })),
                 )
                 .when(times_on, |this| {
-                    this.child(div().w(px(80.)).child(Input::new(&self.times_input)))
+                    this.child(
+                        div()
+                            .w(px(80.))
+                            .child(Input::new(&self.times_input).disabled(locked)),
+                    )
                 })
                 .into_any_element(),
             div()
@@ -1281,13 +1749,18 @@ impl Shell {
                 .child(
                     Checkbox::new("queue-fight-medicine")
                         .checked(medicine_on)
+                        .disabled(locked)
                         .label(SharedString::from(ui_kit::t!("queue.params.medicine")))
                         .on_change(cx.listener(|this, checked: &bool, window, cx| {
                             this.set_medicine_enabled(*checked, window, cx)
                         })),
                 )
                 .when(medicine_on, |this| {
-                    this.child(div().w(px(80.)).child(Input::new(&self.medicine_input)))
+                    this.child(
+                        div()
+                            .w(px(80.))
+                            .child(Input::new(&self.medicine_input).disabled(locked)),
+                    )
                 })
                 .into_any_element(),
             div()
@@ -1297,13 +1770,18 @@ impl Shell {
                 .child(
                     Checkbox::new("queue-fight-stone")
                         .checked(stone_on)
+                        .disabled(locked)
                         .label(SharedString::from(ui_kit::t!("queue.params.stone")))
                         .on_change(cx.listener(|this, checked: &bool, window, cx| {
                             this.set_stone_enabled(*checked, window, cx)
                         })),
                 )
                 .when(stone_on, |this| {
-                    this.child(div().w(px(80.)).child(Input::new(&self.stone_input)))
+                    this.child(
+                        div()
+                            .w(px(80.))
+                            .child(Input::new(&self.stone_input).disabled(locked)),
+                    )
                 })
                 .into_any_element(),
             field_label(theme, "queue.params.series"),
@@ -1860,6 +2338,10 @@ impl Shell {
 impl Drop for Shell {
     fn drop(&mut self) {
         self.stop_probe();
+        self.session_generation += 1;
+        if let Some(mut session) = self.session.take() {
+            session.shutdown();
+        }
         if let Some(writer) = &self.writer {
             let _ = writer.flush();
         }
@@ -2292,10 +2774,13 @@ fn choice_button(
 fn queue_switch(
     id: impl Into<gpui::ElementId>,
     on: bool,
+    locked: bool,
     theme: &UiTheme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let track = if on {
+    let track = if locked {
+        theme.color(Token::Border)
+    } else if on {
         theme.color(Token::SwitchOn)
     } else {
         theme.color(Token::SwitchOff)
@@ -2311,7 +2796,7 @@ fn queue_switch(
         .bg(track)
         .flex()
         .items_center()
-        .cursor_pointer()
+        .when(!locked, |this| this.cursor_pointer().on_click(on_click))
         .child(
             div()
                 .size(px(16.))
@@ -2320,7 +2805,6 @@ fn queue_switch(
                 .when(on, |this| this.ml(px(16.)))
                 .when(!on, |this| this.ml(px(2.))),
         )
-        .on_click(on_click)
         .into_any_element()
 }
 
@@ -2351,6 +2835,60 @@ fn card_name_key(kind: TaskType) -> &'static str {
         TaskType::Recruit => "queue.card.recruit",
         TaskType::Mall => "queue.card.mall",
         TaskType::Award => "queue.card.award",
+    }
+}
+
+fn run_status_text(run: &controller::RunReducer) -> String {
+    match run.state() {
+        controller::RunState::Idle => {
+            if run.needs_recovery() {
+                ui_kit::t!("queue.status.recovery")
+            } else {
+                ui_kit::t!("queue.status.idle")
+            }
+        }
+        controller::RunState::Connecting => ui_kit::t!("queue.status.connecting"),
+        controller::RunState::Running => match run.current() {
+            Some(kind) => ui_kit::t!("queue.status.running", ui_kit::t!(card_name_key(kind))),
+            None => ui_kit::t!("queue.status.running_no_task"),
+        },
+        controller::RunState::Stopping => ui_kit::t!("queue.status.stopping"),
+    }
+}
+
+fn run_notice_text(notice: &controller::RunNotice) -> String {
+    match notice {
+        controller::RunNotice::ConnectFailed(reason) => ui_kit::t!("queue.error.connect", reason),
+        controller::RunNotice::InitFailed(reason) => ui_kit::t!("queue.error.init", reason),
+        controller::RunNotice::RunRejected(reason) => {
+            ui_kit::t!("queue.error.run_rejected", reason)
+        }
+        controller::RunNotice::StopRejected(reason) => {
+            ui_kit::t!("queue.error.stop_rejected", reason)
+        }
+        controller::RunNotice::RunFailed { reasons } => {
+            ui_kit::t!("queue.error.run_failed", reasons.join("; "))
+        }
+        controller::RunNotice::Disconnected => ui_kit::t!("queue.error.disconnected"),
+        controller::RunNotice::StopTimedOut => ui_kit::t!("queue.error.stop_timeout"),
+        controller::RunNotice::SessionClosed => ui_kit::t!("queue.error.session_closed"),
+    }
+}
+
+fn start_error_text(error: &controller::StartError) -> String {
+    match error {
+        controller::StartError::RuntimeNotReady => ui_kit::t!("queue.start.runtime"),
+        controller::StartError::EmptyAddress => ui_kit::t!("queue.start.address"),
+        controller::StartError::EmptyQueue => ui_kit::t!("queue.start.empty"),
+        controller::StartError::InvalidTask { task, reason } => {
+            ui_kit::t!(
+                "queue.start.invalid",
+                ui_kit::t!(card_name_key(*task)),
+                reason
+            )
+        }
+        controller::StartError::Busy => ui_kit::t!("queue.start.busy"),
+        controller::StartError::AwaitingRecovery => ui_kit::t!("queue.start.recovery"),
     }
 }
 
