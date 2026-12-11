@@ -2,8 +2,11 @@
 //!
 //! Nothing here depends on GPUI, so it can be tested without opening a window.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+use time::OffsetDateTime;
 
 use maa::{CoreEvent, EventKind, RunOutcome, TaskSpec, TaskType};
 use maa4linux::config::TaskConfig;
@@ -110,6 +113,25 @@ impl RunState {
     /// Whether a run owns the session (so editing must be locked).
     pub fn is_active(self) -> bool {
         !matches!(self, Self::Idle)
+    }
+}
+
+/// What closing the window should do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Tear the session down and quit right away.
+    Close,
+    /// Ask before stopping the run.
+    Confirm,
+}
+
+/// A close is immediate when nothing runs; while a run owns the session the
+/// user must confirm the stop-and-exit.
+pub fn close_action(state: RunState) -> CloseAction {
+    if state.is_active() {
+        CloseAction::Confirm
+    } else {
+        CloseAction::Close
     }
 }
 
@@ -416,6 +438,293 @@ fn event_task_id(event: &CoreEvent) -> Option<i32> {
     i32::try_from(id).ok()
 }
 
+/// How many log lines the panel keeps before dropping the oldest.
+pub const LOG_CAPACITY: usize = 5000;
+
+/// Severity of one log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    /// Stable label used in the panel and in copied text.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+}
+
+/// One formatted log line. The UI only reads it; the buffer owns the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogLine {
+    time: String,
+    level: LogLevel,
+    text: String,
+}
+
+impl LogLine {
+    /// Local time of day, `HH:MM:SS`.
+    pub fn time(&self) -> &str {
+        &self.time
+    }
+
+    pub fn level(&self) -> LogLevel {
+        self.level
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The full line: `HH:MM:SS LEVEL content`.
+    pub fn render(&self) -> String {
+        format!("{} {} {}", self.time, self.level.as_str(), self.text)
+    }
+}
+
+/// Ring buffer for the run log.
+///
+/// Follow mode is a boolean, not a scroll offset: the view owns scrolling and
+/// only tells the buffer whether it should keep jumping to the newest line.
+#[derive(Debug)]
+pub struct LogBuffer {
+    lines: VecDeque<LogLine>,
+    capacity: usize,
+    dropped: u64,
+    follow: bool,
+}
+
+impl Default for LogBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LogBuffer {
+    pub fn new() -> Self {
+        Self::with_capacity(LOG_CAPACITY)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        assert!(capacity > 0, "the log buffer needs room for one line");
+        Self {
+            lines: VecDeque::with_capacity(capacity.min(1024)),
+            capacity,
+            dropped: 0,
+            follow: true,
+        }
+    }
+
+    /// Append using the current local time.
+    pub fn push(&mut self, level: LogLevel, text: impl Into<String>) {
+        let at = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+        self.push_at(level, text, at);
+    }
+
+    /// Append with an explicit timestamp, used by tests.
+    pub fn push_at(&mut self, level: LogLevel, text: impl Into<String>, at: OffsetDateTime) {
+        if self.lines.len() == self.capacity {
+            self.lines.pop_front();
+            self.dropped += 1;
+        }
+        self.lines.push_back(LogLine {
+            time: format_time(at),
+            level,
+            text: text.into(),
+        });
+    }
+
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.dropped = 0;
+        self.follow = true;
+    }
+
+    pub fn lines(&self) -> impl DoubleEndedIterator<Item = &LogLine> + ExactSizeIterator {
+        self.lines.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// True once the ring dropped at least one line.
+    pub fn is_overflowed(&self) -> bool {
+        self.dropped > 0
+    }
+
+    /// How many lines the ring dropped to stay at capacity.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Whether the view should keep the newest line visible.
+    pub fn is_following(&self) -> bool {
+        self.follow
+    }
+
+    /// Stop following after the user scrolled up.
+    pub fn pause_follow(&mut self) {
+        self.follow = false;
+    }
+
+    /// Resume following, e.g. from the "back to bottom" button.
+    pub fn scroll_to_bottom(&mut self) {
+        self.follow = true;
+    }
+
+    /// All lines joined by newlines, ready for the clipboard.
+    pub fn to_text(&self) -> String {
+        self.lines
+            .iter()
+            .map(LogLine::render)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+fn format_time(at: OffsetDateTime) -> String {
+    format!("{:02}:{:02}:{:02}", at.hour(), at.minute(), at.second())
+}
+
+/// Map one core callback to a log line.
+///
+/// MaaCore sends no `what` for task-chain and sub-task messages, so those
+/// fall back to the task name and action id. Returns `None` only when the
+/// event carries nothing worth showing.
+pub fn core_event_log(event: &CoreEvent) -> Option<(LogLevel, String)> {
+    if event.kind == EventKind::Overflow {
+        return Some((
+            LogLevel::Warn,
+            ui_kit::t!("queue.log.overflow", event.dropped),
+        ));
+    }
+
+    let text = core_event_text(event);
+    if text.is_empty() {
+        None
+    } else {
+        Some((core_event_level(event), text))
+    }
+}
+
+fn core_event_level(event: &CoreEvent) -> LogLevel {
+    match event.msg_id {
+        0 | 1 | 10_000 | 20_000 => LogLevel::Error,
+        10_004 | 20_004 => LogLevel::Warn,
+        2 => match event.what.as_str() {
+            "ConnectFailed" | "ScreencapFailed" | "UnsupportedResolution" => LogLevel::Error,
+            "Disconnect" | "Reconnecting" | "Reconnected" => LogLevel::Warn,
+            _ => LogLevel::Info,
+        },
+        _ if event.what.contains("Failed") || event.what.contains("Error") => LogLevel::Error,
+        _ => LogLevel::Info,
+    }
+}
+
+fn core_event_text(event: &CoreEvent) -> String {
+    // MaaCore puts the localized sub-task message here when it has one.
+    if let Some(message) = event
+        .details
+        .get("msg")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            event
+                .details
+                .get("details")
+                .and_then(|details| details.get("msg"))
+                .and_then(Value::as_str)
+        })
+    {
+        return message.to_owned();
+    }
+
+    let mut text = String::new();
+    let mut first = |part: &str| {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(part);
+    };
+
+    if !event.what.is_empty() {
+        first(&event.what);
+    } else {
+        let action = event_action(event.msg_id);
+        match event.kind {
+            EventKind::TaskChain => {
+                let json = event.json();
+                let name = json
+                    .get("taskchain")
+                    .and_then(Value::as_str)
+                    .unwrap_or("(unknown task)");
+                first(action.unwrap_or("TaskChain"));
+                first(name);
+            }
+            EventKind::SubTask => {
+                let json = event.json();
+                let name = event
+                    .details
+                    .get("task")
+                    .and_then(Value::as_str)
+                    .or_else(|| json.get("subtask").and_then(Value::as_str))
+                    .unwrap_or("(unknown subtask)");
+                first(action.unwrap_or("SubTask"));
+                first(name);
+            }
+            _ => {
+                if let Some(action) = action {
+                    first(action);
+                }
+            }
+        }
+    }
+
+    if !event.why.is_empty() {
+        first(&format!("({})", event.why));
+    }
+
+    if event.kind == EventKind::Unknown && !event.details.is_null() {
+        let details = event.details.to_string();
+        let details = if details.chars().count() > 200 {
+            let mut truncated: String = details.chars().take(200).collect();
+            truncated.push('…');
+            truncated
+        } else {
+            details
+        };
+        first(&format!("msg_id={} details={details}", event.msg_id));
+    }
+
+    text
+}
+
+fn event_action(msg_id: i32) -> Option<&'static str> {
+    match msg_id {
+        10_000 => Some("TaskChainError"),
+        10_001 => Some("TaskChainStart"),
+        10_002 => Some("TaskChainCompleted"),
+        10_003 => Some("TaskChainExtraInfo"),
+        10_004 => Some("TaskChainStopped"),
+        20_000 => Some("SubTaskError"),
+        20_001 => Some("SubTaskStart"),
+        20_002 => Some("SubTaskCompleted"),
+        20_003 => Some("SubTaskExtraInfo"),
+        20_004 => Some("SubTaskStopped"),
+        _ => None,
+    }
+}
+
 /// Human-readable duration for the connection-test line.
 ///
 /// Sub-second values stay in milliseconds; longer values use seconds with
@@ -493,6 +802,14 @@ mod tests {
             Some("1280×720")
         );
         assert_eq!(resolution_text(None), None);
+    }
+
+    #[test]
+    fn closing_is_immediate_only_when_the_run_is_idle() {
+        assert_eq!(close_action(RunState::Idle), CloseAction::Close);
+        assert_eq!(close_action(RunState::Connecting), CloseAction::Confirm);
+        assert_eq!(close_action(RunState::Running), CloseAction::Confirm);
+        assert_eq!(close_action(RunState::Stopping), CloseAction::Confirm);
     }
 
     #[test]
@@ -1349,5 +1666,122 @@ mod tests {
         assert_eq!(run.state(), RunState::Idle);
         assert_eq!(shared.lock().expect("fake lock").stops, 1);
         session.shutdown();
+    }
+
+    fn at(hour: u8, minute: u8, second: u8) -> OffsetDateTime {
+        OffsetDateTime::UNIX_EPOCH
+            .replace_time(time::Time::from_hms(hour, minute, second).expect("valid time"))
+    }
+
+    fn push(buffer: &mut LogBuffer, text: &str) {
+        buffer.push_at(LogLevel::Info, text, at(12, 34, 56));
+    }
+
+    #[test]
+    fn log_ring_keeps_the_newest_5000_lines() {
+        let mut buffer = LogBuffer::new();
+        for index in 0..(LOG_CAPACITY + 5) {
+            push(&mut buffer, &format!("line {index}"));
+        }
+
+        assert_eq!(buffer.len(), LOG_CAPACITY);
+        assert!(buffer.is_overflowed());
+        assert_eq!(buffer.dropped(), 5);
+        assert_eq!(buffer.lines().next().expect("first").text(), "line 5");
+        assert_eq!(
+            buffer.lines().last().expect("last").text(),
+            format!("line {}", LOG_CAPACITY + 4)
+        );
+    }
+
+    #[test]
+    fn log_clear_empties_the_ring_and_resets_overflow() {
+        let mut buffer = LogBuffer::with_capacity(2);
+        push(&mut buffer, "one");
+        push(&mut buffer, "two");
+        push(&mut buffer, "three");
+        assert!(buffer.is_overflowed());
+
+        buffer.clear();
+
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.len(), 0);
+        assert!(!buffer.is_overflowed());
+        assert!(buffer.is_following());
+        assert_eq!(buffer.to_text(), "");
+    }
+
+    #[test]
+    fn log_follow_pauses_after_scrolling_up_and_resumes_at_bottom() {
+        let mut buffer = LogBuffer::new();
+        assert!(buffer.is_following());
+
+        buffer.pause_follow();
+        assert!(!buffer.is_following());
+
+        buffer.scroll_to_bottom();
+        assert!(buffer.is_following());
+    }
+
+    #[test]
+    fn log_lines_use_local_time_level_and_content() {
+        let mut buffer = LogBuffer::new();
+        buffer.push_at(LogLevel::Warn, "disk almost full", at(9, 5, 7));
+        buffer.push_at(LogLevel::Error, "core crashed", at(23, 59, 59));
+
+        let lines: Vec<_> = buffer.lines().collect();
+        assert_eq!(lines[0].time(), "09:05:07");
+        assert_eq!(lines[0].level(), LogLevel::Warn);
+        assert_eq!(lines[0].render(), "09:05:07 WARN disk almost full");
+        assert_eq!(lines[1].render(), "23:59:59 ERROR core crashed");
+    }
+
+    #[test]
+    fn core_levels_map_errors_stops_and_connection_failures() {
+        let error = CoreEvent::from_message(20_000, r#"{"details":{"task":"Fight"}}"#);
+        let stopped = CoreEvent::from_message(20_004, r#"{"details":{"task":"Fight"}}"#);
+        let start = CoreEvent::from_message(20_001, r#"{"details":{"task":"Fight"}}"#);
+        let failed = CoreEvent::from_message(2, r#"{"what":"ConnectFailed","why":"adb"}"#);
+
+        assert_eq!(core_event_log(&error).expect("line").0, LogLevel::Error);
+        assert_eq!(core_event_log(&stopped).expect("line").0, LogLevel::Warn);
+        assert_eq!(core_event_log(&start).expect("line").0, LogLevel::Info);
+        assert_eq!(core_event_log(&failed).expect("line").0, LogLevel::Error);
+    }
+
+    #[test]
+    fn core_text_prefers_the_sub_task_message_and_falls_back_to_names() {
+        let message = CoreEvent::from_message(
+            20_003,
+            r#"{"what":"","details":{"task":"Fight","details":{"msg":"正在战斗"}}}"#,
+        );
+        assert_eq!(
+            core_event_log(&message).expect("line").1,
+            "正在战斗",
+            "the core-provided message wins"
+        );
+
+        let chain = CoreEvent::from_message(10_001, r#"{"taskchain":"StartUp"}"#);
+        assert_eq!(
+            core_event_log(&chain).expect("line").1,
+            "TaskChainStart StartUp"
+        );
+
+        let subtask = CoreEvent::from_message(20_001, r#"{"details":{"task":"Fight"}}"#);
+        assert_eq!(
+            core_event_log(&subtask).expect("line").1,
+            "SubTaskStart Fight"
+        );
+    }
+
+    #[test]
+    fn core_connection_events_and_unknown_payloads_stay_readable() {
+        let connected = CoreEvent::from_message(2, r#"{"what":"Connected","why":""}"#);
+        assert_eq!(core_event_log(&connected).expect("line").1, "Connected");
+
+        let unknown = CoreEvent::from_message(999, r#"{"details":{"x":1}}"#);
+        let text = core_event_log(&unknown).expect("line").1;
+        assert!(text.contains("msg_id=999"), "{text}");
+        assert!(text.contains("details="), "{text}");
     }
 }

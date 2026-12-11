@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, Hsla, IntoElement,
-    ParentElement, Render, SharedString, Styled, Subscription, Window, WindowBounds, WindowOptions,
-    div, prelude::*, px, size,
+    ParentElement, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Styled,
+    Subscription, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
 };
 use maa::{
     AwardParams, CLIENT_TYPES, ConnectState, CoreConfig, DroneUse, FightParams, InfrastMode,
@@ -23,12 +23,13 @@ use maa4linux::connect::{self, ConnectionReport, RUNTIME_INSTALL_COMMAND};
 use maa4linux::paths::{Env, RuntimeLayout};
 use maa4linux::runtime::{self, RealCoreLoader};
 use ui_kit::widgets::{
-    Checkbox, Disableable, IndexPath, Input, InputEvent, InputState, Root, SearchableVec, Select,
-    SelectEvent, SelectState, Switch,
+    Checkbox, Disableable, IndexPath, Input, InputEvent, InputState, Notification, Root,
+    SearchableVec, Select, SelectEvent, SelectState, Switch, WindowExt,
 };
-use ui_kit::{Token, UI_FONT_FAMILY, UiTheme};
+use ui_kit::{MONO_FONT_FAMILY, Token, UI_FONT_FAMILY, UiTheme};
 
-use crate::controller::{self, RuntimeGate};
+use crate::controller::{self, CloseAction, LogLevel, RuntimeGate};
+use crate::instance;
 use crate::window::Decorations;
 
 const TITLEBAR_HEIGHT: f32 = 32.0;
@@ -46,7 +47,13 @@ pub struct Startup {
 }
 
 /// Open the one and only application window.
-pub fn open(cx: &mut App, decorations: Decorations, startup: Startup) {
+pub fn open(
+    cx: &mut App,
+    decorations: Decorations,
+    startup: Startup,
+    instance: Option<instance::Guard>,
+    activations: Option<crossbeam_channel::Receiver<()>>,
+) {
     let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
     let title = ui_kit::t!("app.title");
 
@@ -64,8 +71,12 @@ pub fn open(cx: &mut App, decorations: Decorations, startup: Startup) {
             ..Default::default()
         },
         move |window, cx| {
-            let shell = cx.new(|cx| Shell::new(window, cx, decorations, startup));
-            shell.update(cx, |this, cx| this.start_runtime_check(cx));
+            let shell =
+                cx.new(|cx| Shell::new(window, cx, decorations, startup, instance, activations));
+            shell.update(cx, |this, cx| {
+                this.start_runtime_check(cx);
+                this.spawn_activation_pump(window, cx);
+            });
             cx.new(|cx| Root::new(shell, window, cx))
         },
     )
@@ -132,6 +143,14 @@ enum RunSignal {
 /// A dropdown whose items are already-localised labels.
 type CardSelect = SelectState<SearchableVec<String>>;
 
+/// A toast queued on the UI thread; `render` hands it to the notification
+/// overlay, which is the only place a [`Window`] is available.
+#[derive(Debug, Clone)]
+enum Toast {
+    Info(String),
+    Error(String),
+}
+
 struct Shell {
     decorations: Decorations,
     tab: Tab,
@@ -175,11 +194,24 @@ struct Shell {
     invalid_card: Option<TaskType>,
     start_error: Option<controller::StartError>,
 
+    log: controller::LogBuffer,
+    log_scroll: ScrollHandle,
+    log_collapsed: bool,
+    pending_toasts: Vec<Toast>,
+
     autostart_path: Option<PathBuf>,
     autostart_enabled: bool,
     autostart_error: Option<String>,
 
     copied_command: bool,
+    /// The single-instance guard: dropping it removes the socket and pid file.
+    instance: Option<instance::Guard>,
+    /// Activation requests from later launches, polled by the GPUI task.
+    activations: Option<crossbeam_channel::Receiver<()>>,
+    /// The close-confirmation dialog is on screen.
+    close_dialog_open: bool,
+    /// The user confirmed; a background task waits for the stop to finish.
+    close_pending: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -189,6 +221,8 @@ impl Shell {
         cx: &mut Context<Self>,
         decorations: Decorations,
         startup: Startup,
+        instance: Option<instance::Guard>,
+        activations: Option<crossbeam_channel::Receiver<()>>,
     ) -> Self {
         let Startup {
             env,
@@ -450,10 +484,18 @@ impl Shell {
             run: controller::RunReducer::new(),
             invalid_card: None,
             start_error: None,
+            log: controller::LogBuffer::new(),
+            log_scroll: ScrollHandle::new(),
+            log_collapsed: false,
+            pending_toasts: Vec::new(),
             autostart_path,
             autostart_enabled,
             autostart_error: None,
             copied_command: false,
+            instance,
+            activations,
+            close_dialog_open: false,
+            close_pending: false,
             _subscriptions: {
                 let mut subscriptions = vec![adb_subscription, address_subscription];
                 subscriptions.extend(fight_subscriptions);
@@ -1177,6 +1219,9 @@ impl Shell {
         match self.run.start(input) {
             Ok(command) => {
                 self.invalid_card = None;
+                self.log.push(LogLevel::Info, ui_kit::t!("queue.log.start"));
+                self.pending_toasts
+                    .push(Toast::Info(ui_kit::t!("queue.toast.started")));
                 self.execute(command, cx);
             }
             Err(error) => {
@@ -1187,6 +1232,9 @@ impl Shell {
                 if self.invalid_card.is_some() {
                     self.expanded = self.invalid_card;
                 }
+                let message = start_error_text(&error);
+                self.log.push(LogLevel::Warn, message.clone());
+                self.pending_toasts.push(Toast::Error(message));
                 self.start_error = Some(error);
             }
         }
@@ -1195,9 +1243,40 @@ impl Shell {
 
     fn stop_run(&mut self, cx: &mut Context<Self>) {
         if let Some(command) = self.run.request_stop(Instant::now()) {
+            self.log.push(LogLevel::Info, ui_kit::t!("queue.log.stop"));
+            self.pending_toasts
+                .push(Toast::Info(ui_kit::t!("queue.toast.stopping")));
             self.execute(command, cx);
         }
         cx.notify();
+    }
+
+    /// Keep reducer, log and toast in step for a failed connection/start.
+    fn note_connect_failed(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        let active = self.run.state().is_active();
+        self.run.connect_failed(reason.clone());
+        if active {
+            self.log.push(
+                LogLevel::Error,
+                ui_kit::t!("queue.log.connect_failed", &reason),
+            );
+            self.pending_toasts.push(Toast::Error(ui_kit::t!(
+                "queue.toast.connect_failed",
+                &reason
+            )));
+        }
+    }
+
+    fn note_init_failed(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.log.push(
+            LogLevel::Error,
+            ui_kit::t!("queue.log.init_failed", &reason),
+        );
+        self.pending_toasts
+            .push(Toast::Error(ui_kit::t!("queue.toast.init_failed", &reason)));
+        self.run.init_failed(reason);
     }
 
     fn execute(&mut self, command: controller::RunCommand, cx: &mut Context<Self>) {
@@ -1283,7 +1362,7 @@ impl Shell {
         while let Ok(signal) = signals.try_recv() {
             changed = true;
             match signal {
-                RunSignal::ConnectRejected(reason) => self.run.connect_failed(reason),
+                RunSignal::ConnectRejected(reason) => self.note_connect_failed(reason),
                 RunSignal::RunStarted(ids) => self.run.run_started(ids),
                 RunSignal::RunRejected(reason) => self.run.run_rejected(reason),
                 RunSignal::StopRejected(reason) => self.run.stop_rejected(reason),
@@ -1303,7 +1382,7 @@ impl Shell {
                     }
                 }
                 SessionEvent::InitFailed { reason } => {
-                    self.run.init_failed(reason);
+                    self.note_init_failed(reason);
                     self.drop_session();
                 }
                 SessionEvent::State(ConnectState::Connected { .. }) => {
@@ -1312,10 +1391,18 @@ impl Shell {
                     }
                 }
                 SessionEvent::State(ConnectState::Failed { reason }) => {
-                    self.run.connect_failed(reason.to_string());
+                    self.note_connect_failed(reason.to_string());
                 }
                 SessionEvent::State(_) => {}
-                SessionEvent::Core(event) => self.run.core_event(&event),
+                SessionEvent::Core(event) => {
+                    self.run.core_event(&event);
+                    if let Some((level, text)) = controller::core_event_log(&event) {
+                        self.log.push(level, text);
+                        if self.log.is_following() {
+                            self.log_scroll.scroll_to_bottom();
+                        }
+                    }
+                }
                 SessionEvent::Run(outcome) => self.run.outcome(outcome),
                 SessionEvent::Closed => {
                     self.session = None;
@@ -1446,7 +1533,101 @@ impl Shell {
         }
     }
 
+    /// Poll activation requests from later launches and bring this window
+    /// forward. Wayland compositors may refuse the focus request; activation
+    /// is best effort and only logged.
+    fn spawn_activation_pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(activations) = self.activations.take() else {
+            return;
+        };
+        cx.spawn_in(&*window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROBE_POLL).await;
+                if activations.try_recv().is_err() {
+                    continue;
+                }
+                while activations.try_recv().is_ok() {}
+                eprintln!("info: instance: activating the running window");
+                let activated = this.update_in(cx, |_this, window, _cx| {
+                    window.activate_window();
+                });
+                if activated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_pending || self.close_dialog_open {
+            return;
+        }
+        if controller::close_action(self.run.state()) == CloseAction::Confirm {
+            self.open_close_dialog(window, cx);
+            return;
+        }
+        self.exit_now(window, cx);
+    }
+
+    /// Ask before a run is stopped and the window goes away.
+    fn open_close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_dialog_open = true;
+        let shell = cx.entity();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let confirm = shell.clone();
+            let cancel = shell.clone();
+            dialog
+                .confirm()
+                .title(ui_kit::t!("app.close.title"))
+                .description(ui_kit::t!("app.close.body"))
+                .ok_text(ui_kit::t!("app.close.confirm"))
+                .cancel_text(ui_kit::t!("app.close.cancel"))
+                .on_ok(move |_, window, cx| {
+                    confirm.update(cx, |this, cx| this.begin_closing(window, cx));
+                    true
+                })
+                .on_cancel(move |_, _, cx| {
+                    // Cancelling leaves the run untouched.
+                    cancel.update(cx, |this, _| this.close_dialog_open = false);
+                    true
+                })
+        });
+    }
+
+    /// Stop the run, wait for `AsstStop` within the usual 30-second budget,
+    /// then shut the session down and close the window.
+    fn begin_closing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_pending {
+            return;
+        }
+        self.close_dialog_open = false;
+        self.close_pending = true;
+        self.stop_run(cx);
+        let deadline = Instant::now() + controller::STOP_TIMEOUT;
+        cx.spawn_in(&*window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROBE_POLL).await;
+                let done = match this.update(cx, |this, _cx| {
+                    // `Idle` covers a completed stop, a rejected connection or
+                    // an actor that already ended; the deadline covers a stop
+                    // the core never acknowledged.
+                    !this.run.state().is_active() || Instant::now() >= deadline
+                }) {
+                    Ok(done) => done,
+                    Err(_) => return,
+                };
+                if done {
+                    let _ = this.update_in(cx, |this, window, cx| this.exit_now(window, cx));
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn exit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_probe();
         self.session_generation += 1;
         if let Some(mut session) = self.session.take() {
@@ -1457,6 +1638,8 @@ impl Shell {
         {
             eprintln!("warn: {error}");
         }
+        // Drop the guard so the socket and pid file disappear with the window.
+        self.instance = None;
         window.remove_window();
         cx.notify();
     }
@@ -1663,6 +1846,167 @@ impl Shell {
             .into_any_element()
     }
 
+    fn clear_log(&mut self, cx: &mut Context<Self>) {
+        self.log.clear();
+        self.log_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    fn copy_log(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(self.log.to_text()));
+        cx.notify();
+    }
+
+    fn back_to_log_bottom(&mut self, cx: &mut Context<Self>) {
+        self.log.scroll_to_bottom();
+        self.log_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn log_panel(&self, theme: &UiTheme, cx: &mut Context<Self>) -> AnyElement {
+        let collapsed = self.log_collapsed;
+        let rows: Vec<AnyElement> = self.log.lines().map(|line| log_row(line, theme)).collect();
+
+        let header = div()
+            .id("queue-log-header")
+            .flex_none()
+            .h(px(28.))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .bg(theme.color(Token::PanelBg))
+            .border_b_1()
+            .border_color(theme.color(Token::Border))
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.color(Token::TextPrimary))
+                    .child(SharedString::from(ui_kit::t!("queue.log.title"))),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(10.))
+                    .text_color(theme.color(Token::TextTertiary))
+                    .child(SharedString::from(format!("{}", self.log.len()))),
+            )
+            .child(div().flex_1())
+            .when(self.log.is_overflowed(), |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme.color(Token::LogWarn))
+                        .child(SharedString::from(ui_kit::t!(
+                            "queue.log.dropped",
+                            self.log.dropped()
+                        ))),
+                )
+            })
+            .when(!self.log.is_following(), |this| {
+                this.child(log_button(
+                    "queue-log-bottom",
+                    ui_kit::t!("queue.log.bottom"),
+                    theme,
+                    cx.listener(|this, _, _, cx| this.back_to_log_bottom(cx)),
+                ))
+            })
+            .child(log_button(
+                "queue-log-copy",
+                ui_kit::t!("queue.log.copy"),
+                theme,
+                cx.listener(|this, _, _, cx| this.copy_log(cx)),
+            ))
+            .child(log_button(
+                "queue-log-clear",
+                ui_kit::t!("queue.log.clear"),
+                theme,
+                cx.listener(|this, _, _, cx| this.clear_log(cx)),
+            ))
+            .child(log_button(
+                "queue-log-fold",
+                ui_kit::t!(if collapsed {
+                    "queue.log.expand"
+                } else {
+                    "queue.log.collapse"
+                }),
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.log_collapsed = !this.log_collapsed;
+                    cx.notify();
+                }),
+            ));
+
+        let body = div()
+            .id("queue-log-body")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.log_scroll)
+            .font_family(MONO_FONT_FAMILY)
+            .p_1()
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                let delta = match &event.delta {
+                    ScrollDelta::Pixels(delta) => delta.y,
+                    ScrollDelta::Lines(delta) => px(delta.y * 18.0),
+                };
+                if delta > px(0.) && this.log.is_following() {
+                    this.log.pause_follow();
+                    cx.notify();
+                }
+            }))
+            .when(self.log.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.color(Token::TextTertiary))
+                        .child(SharedString::from(ui_kit::t!("queue.log.empty"))),
+                )
+            })
+            .children(rows)
+            .when(self.log.is_overflowed(), |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .pt_1()
+                        .text_size(px(10.))
+                        .text_color(theme.color(Token::LogWarn))
+                        .child(SharedString::from(ui_kit::t!(
+                            "queue.log.dropped",
+                            self.log.dropped()
+                        ))),
+                )
+            });
+
+        div()
+            .id("queue-log")
+            .flex_none()
+            .w_full()
+            .px_4()
+            .pb_2()
+            .child(
+                div()
+                    .id("queue-log-frame")
+                    .h(px(if collapsed { 32. } else { 160. }))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .bg(theme.color(Token::CardBg))
+                    .border_1()
+                    .border_color(theme.color(Token::Border))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .child(header)
+                    .when(!collapsed, |this| this.child(body)),
+            )
+            .into_any_element()
+    }
+
     fn run_bar(&self, theme: &UiTheme, cx: &mut Context<Self>) -> AnyElement {
         let tasks: Vec<TaskConfig> = self
             .config
@@ -1766,6 +2110,22 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_2()
+            .when_some(message, |this, message| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(theme.color(Token::Error))
+                                .child(SharedString::from(message)),
+                        )
+                        .when(self.run.needs_recovery(), |this| this.child(rebuild)),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1802,22 +2162,6 @@ impl Shell {
                             .child(start),
                     ),
             )
-            .when_some(message, |this, message| {
-                this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_xs()
-                                .text_color(theme.color(Token::Error))
-                                .child(SharedString::from(message)),
-                        )
-                        .when(self.run.needs_recovery(), |this| this.child(rebuild)),
-                )
-            })
             .into_any_element()
     }
 
@@ -2813,7 +3157,23 @@ impl Drop for Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for toast in std::mem::take(&mut self.pending_toasts) {
+            let note = match toast {
+                Toast::Info(message) => Notification::info(message),
+                Toast::Error(message) => Notification::error(message),
+            };
+            window.push_notification(note, cx);
+        }
+
+        // Reaching the bottom by hand clears the paused state, so the next
+        // line follows again without the user pressing the button.
+        if !self.log.is_following()
+            && self.log_scroll.offset().y <= self.log_scroll.max_offset().y + px(1.)
+        {
+            self.log.scroll_to_bottom();
+        }
+
         if let Some(writer) = &self.writer
             && let Some(error) = writer.take_error()
         {
@@ -2837,7 +3197,8 @@ impl Render for Shell {
                     .child(self.tab_bar(&theme, cx))
                     .child(self.content(&theme, cx))
                     .when(self.tab == Tab::OneKey, |this| {
-                        this.child(self.run_bar(&theme, cx))
+                        this.child(self.log_panel(&theme, cx))
+                            .child(self.run_bar(&theme, cx))
                     })
                     .into_any_element(),
             }
@@ -2914,6 +3275,69 @@ fn action_button(
         .hover(move |style| style.bg(hover))
         .child(label.into())
         .on_click(on_click)
+        .into_any_element()
+}
+
+fn log_button(
+    id: &'static str,
+    label: String,
+    theme: &UiTheme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(20.))
+        .px_2()
+        .flex()
+        .items_center()
+        .rounded_md()
+        .text_size(px(11.))
+        .text_color(theme.color(Token::TextSecondary))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme.color(Token::TitlebarButtonHover)))
+        .child(SharedString::from(label))
+        .on_click(on_click)
+        .into_any_element()
+}
+
+fn log_row(line: &controller::LogLine, theme: &UiTheme) -> AnyElement {
+    let color = match line.level() {
+        LogLevel::Info => Token::LogInfo,
+        LogLevel::Warn => Token::LogWarn,
+        LogLevel::Error => Token::LogError,
+    };
+
+    div()
+        .flex_none()
+        .w_full()
+        .flex()
+        .items_start()
+        .gap_2()
+        .text_size(px(11.))
+        .child(
+            div()
+                .flex_none()
+                .text_color(theme.color(Token::TextTertiary))
+                .child(SharedString::from(line.time().to_owned())),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(px(38.))
+                .text_color(theme.color(color))
+                .child(SharedString::from(line.level().as_str())),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(theme.color(Token::TextPrimary))
+                .child(SharedString::from(line.text().to_owned())),
+        )
         .into_any_element()
 }
 
