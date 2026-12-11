@@ -97,6 +97,8 @@ WAYLAND_DISPLAY=wayland-1 grim shot.png
 
 依赖：`labwc`、`grim`、`wtype`、`wlr-randr`；指针注入还需要 `cc`、`wayland-scanner`
 和 `wayland-client` 头文件（Arch：`pacman -S labwc grim wtype wlr-randr wayland`）。
+没有 root 时，也可以把发行版包解到 `.dev/gui-tools/bin/`；脚本会优先使用该目录
+（`.dev/` 已在 `.gitignore` 中）。
 
 ```bash
 scripts/gui-smoke-labwc.sh --wait 2 \

@@ -33,6 +33,10 @@ usage() {
 }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Optional local cache of distro helpers (grim/wtype/wlr-randr), see docs.
+if [[ -d "$ROOT/.dev/gui-tools/bin" ]]; then
+    PATH="$ROOT/.dev/gui-tools/bin:$PATH"
+fi
 OUT="$ROOT/.dev/gui-smoke"
 APP="$ROOT/.dev/target/debug/maa4linux-gui"
 WIDTH=1280
