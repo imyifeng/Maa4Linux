@@ -3611,6 +3611,7 @@ dependencies = [
  "gpui-pre-platform",
  "maa",
  "maa4linux",
+ "serde_json",
  "ui-kit",
 ]
 
