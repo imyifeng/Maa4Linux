@@ -138,8 +138,8 @@ impl Palette {
             rgb(0xFFFFFF).into(),    // InputBg
             rgb(0xE0E0E0).into(),    // Border
             rgb(0x000000).into(),    // TextPrimary
-            rgba(0x99000000).into(), // TextSecondary
-            rgba(0x7F000000).into(), // TextTertiary
+            rgba(0x00000099).into(), // TextSecondary
+            rgba(0x0000007F).into(), // TextTertiary
             rgb(0x326CF3).into(),    // Accent
             rgb(0x2B5FD9).into(),    // AccentHover
             rgb(0x228B22).into(),    // Success
@@ -148,13 +148,13 @@ impl Palette {
             rgb(0x008B8B).into(),    // LogInfo
             rgb(0xB8860B).into(),    // LogWarn
             rgb(0x8B0000).into(),    // LogError
-            rgba(0x7F000000).into(), // LogDebug
+            rgba(0x0000007F).into(), // LogDebug
             rgb(0x326CF3).into(),    // SwitchOn
             rgb(0xCCCCCC).into(),    // SwitchOff
             rgb(0x326CF3).into(),    // TabActiveBg
             rgb(0xFFFFFF).into(),    // TabActiveText
             rgb(0xFFFFFF).into(),    // TabInactiveBg
-            rgba(0x7F000000).into(), // TabInactiveText
+            rgba(0x0000007F).into(), // TabInactiveText
             rgb(0xF3F3F3).into(),    // TitlebarBg
             rgb(0x000000).into(),    // TitlebarText
             rgb(0xE5E5E5).into(),    // TitlebarButtonHover
@@ -172,8 +172,8 @@ impl Palette {
             rgb(0x1C1C1C).into(),    // InputBg
             rgb(0x3A3A3A).into(),    // Border
             rgb(0xE6E6E6).into(),    // TextPrimary
-            rgba(0xB3E6E6E6).into(), // TextSecondary
-            rgba(0x7FE6E6E6).into(), // TextTertiary
+            rgba(0xE6E6E6B3).into(), // TextSecondary
+            rgba(0xE6E6E67F).into(), // TextTertiary
             rgb(0x326CF3).into(),    // Accent
             rgb(0x5B8CFF).into(),    // AccentHover
             rgb(0x90EE90).into(),    // Success
@@ -182,13 +182,13 @@ impl Palette {
             rgb(0x00C8C8).into(),    // LogInfo
             rgb(0xDAA520).into(),    // LogWarn
             rgb(0xFF4040).into(),    // LogError
-            rgba(0x7FE6E6E6).into(), // LogDebug
+            rgba(0xE6E6E67F).into(), // LogDebug
             rgb(0x326CF3).into(),    // SwitchOn
             rgb(0x4A4A4A).into(),    // SwitchOff
             rgb(0x326CF3).into(),    // TabActiveBg
             rgb(0xFFFFFF).into(),    // TabActiveText
             rgb(0x1C1C1C).into(),    // TabInactiveBg
-            rgba(0xB3E6E6E6).into(), // TabInactiveText
+            rgba(0xE6E6E6B3).into(), // TabInactiveText
             rgb(0x252525).into(),    // TitlebarBg
             rgb(0xE6E6E6).into(),    // TitlebarText
             rgb(0x3A3A3A).into(),    // TitlebarButtonHover
@@ -338,6 +338,19 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    #[test]
+    fn every_token_is_visible_in_both_modes() {
+        for palette in [Palette::light(), Palette::dark()] {
+            for token in Token::ALL {
+                assert!(
+                    palette.get(token).a > 0.0,
+                    "{} is fully transparent",
+                    token.name()
+                );
+            }
+        }
+    }
 
     #[test]
     fn every_token_has_a_distinct_name() {
