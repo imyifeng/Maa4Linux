@@ -19,6 +19,7 @@ maa = { path = "../maa" }
 crossbeam-channel.workspace = true
 libc.workspace = true
 serde_json.workspace = true
+time.workspace = true
 ui-kit = { path = "../ui-kit" }
 
 [dev-dependencies]
