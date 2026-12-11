@@ -1841,6 +1841,22 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_2()
+            .when_some(message, |this, message| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(theme.color(Token::Error))
+                                .child(SharedString::from(message)),
+                        )
+                        .when(self.run.needs_recovery(), |this| this.child(rebuild)),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1877,22 +1893,6 @@ impl Shell {
                             .child(start),
                     ),
             )
-            .when_some(message, |this, message| {
-                this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_xs()
-                                .text_color(theme.color(Token::Error))
-                                .child(SharedString::from(message)),
-                        )
-                        .when(self.run.needs_recovery(), |this| this.child(rebuild)),
-                )
-            })
             .into_any_element()
     }
 
