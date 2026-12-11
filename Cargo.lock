@@ -3607,6 +3607,7 @@ dependencies = [
 name = "maa4linux-gui"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "gpui-pre",
  "gpui-pre-platform",
  "maa",
