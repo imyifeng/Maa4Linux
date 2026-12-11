@@ -204,6 +204,13 @@ impl Shell {
             .clone()
             .map(|path| maa4linux::config::ConfigWriter::spawn(path, DEFAULT_DEBOUNCE));
 
+        // Opening the GUI is the upgrade point: a v1 file is migrated in
+        // memory on load, and this immediate write persists it as v2. Unknown
+        // fields round-trip unchanged.
+        if let (Some(writer), Some(config)) = (&writer, &config) {
+            writer.save_now(config.clone());
+        }
+
         Self {
             decorations,
             tab: Tab::OneKey,
