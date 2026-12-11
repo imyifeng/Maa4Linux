@@ -3610,9 +3610,11 @@ dependencies = [
  "crossbeam-channel",
  "gpui-pre",
  "gpui-pre-platform",
+ "libc",
  "maa",
  "maa4linux",
  "serde_json",
+ "tempfile",
  "ui-kit",
 ]
 
