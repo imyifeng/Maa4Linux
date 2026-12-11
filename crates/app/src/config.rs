@@ -202,6 +202,23 @@ fn parse_touch_mode(field: &str, value: &Value) -> Result<TouchMode, ConfigError
     }
 }
 
+/// The queue a fresh config starts with: the six cards in their default
+/// order, all enabled, with the fixed default parameters from [`maa`].
+pub fn default_task_queue() -> Vec<TaskConfig> {
+    maa::TaskType::DEFAULT_QUEUE
+        .iter()
+        .map(|&task| {
+            let spec = maa::TaskSpec::default_for(task);
+            TaskConfig {
+                task_type: task.as_str().to_owned(),
+                enabled: true,
+                params: spec.params_json(),
+                extra: Map::new(),
+            }
+        })
+        .collect()
+}
+
 /// One `tasks[]` entry. `type` is kept as a string here; typed task
 /// parameters arrive with the task commands.
 #[derive(Debug, Clone, PartialEq)]
@@ -368,6 +385,18 @@ impl Config {
     /// Move a successful address to the front of the history.
     pub fn remember_address(&mut self, address: &str) {
         self.connection.remember_address(address);
+    }
+
+    /// Seed the six default task cards when the queue has never been written.
+    ///
+    /// An existing queue is never extended, reordered or overwritten: once
+    /// the user has any tasks, this is a no-op. Returns whether it seeded.
+    pub fn ensure_default_queue(&mut self) -> bool {
+        if !self.tasks.is_empty() {
+            return false;
+        }
+        self.tasks = default_task_queue();
+        true
     }
 }
 
@@ -948,6 +977,48 @@ mod tests {
         );
         assert_eq!(reparsed.tasks[0].extra["future_task"], json!("keep-me"));
         assert_eq!(reparsed.ui.extra["future_ui"], json!(3));
+    }
+
+    #[test]
+    fn an_empty_task_list_is_seeded_with_the_six_default_cards() {
+        let mut config = Config::parse("{}").expect("valid");
+        assert!(config.ensure_default_queue());
+
+        let types: Vec<&str> = config
+            .tasks
+            .iter()
+            .map(|task| task.task_type.as_str())
+            .collect();
+        assert_eq!(
+            types,
+            ["StartUp", "Fight", "Infrast", "Recruit", "Mall", "Award"]
+        );
+        assert!(config.tasks.iter().all(|task| task.enabled));
+        assert_eq!(config.tasks[1].params["stage"], json!(""));
+        assert_eq!(config.tasks[1].params["series"], json!(0));
+        assert_eq!(config.tasks[3].params["times"], json!(4));
+    }
+
+    #[test]
+    fn seeding_leaves_an_existing_queue_alone() {
+        let mut config = Config::parse(
+            r#"{"tasks":[{"type":"Fight","enabled":false,"params":{"stage":"1-7","times":2}}]}"#,
+        )
+        .expect("valid");
+
+        assert!(!config.ensure_default_queue());
+        assert_eq!(config.tasks.len(), 1);
+        assert!(!config.tasks[0].enabled);
+        assert_eq!(config.tasks[0].params["stage"], "1-7");
+    }
+
+    #[test]
+    fn the_seeded_queue_round_trips_through_json() {
+        let mut config = Config::default();
+        config.ensure_default_queue();
+
+        let reparsed = Config::parse(&config.to_json()).expect("round-trip");
+        assert_eq!(reparsed, config);
     }
 
     #[test]

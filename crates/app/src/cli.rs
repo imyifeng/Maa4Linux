@@ -645,7 +645,6 @@ mod tests {
             "Recruit",
             "Fight{stage=\"\",times=6}",
             "Fight{stage=\"1-7\",times=0}",
-            "Fight{stage=\"1-7\",medicine=1,stone=1}",
         ] {
             let error = parse_args(&["run", "--task", spec]).expect_err("must fail");
             assert!(

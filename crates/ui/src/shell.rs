@@ -12,12 +12,14 @@ use gpui::{
     ParentElement, Render, SharedString, Styled, Subscription, Window, WindowBounds, WindowOptions,
     div, prelude::*, px, size,
 };
-use maa::TouchMode;
-use maa4linux::config::{Config, DEFAULT_DEBOUNCE, ThemeMode};
+use maa::{
+    CLIENT_TYPES, DroneUse, FightParams, InfrastMode, StartUpParams, TaskSpec, TaskType, TouchMode,
+};
+use maa4linux::config::{Config, DEFAULT_DEBOUNCE, TaskConfig, ThemeMode};
 use maa4linux::connect::{self, ConnectionReport, RUNTIME_INSTALL_COMMAND};
 use maa4linux::paths::{Env, RuntimeLayout};
 use maa4linux::runtime::{self, RealCoreLoader};
-use ui_kit::widgets::{Input, InputEvent, InputState, Root};
+use ui_kit::widgets::{Checkbox, Input, InputEvent, InputState, Root};
 use ui_kit::{Token, UI_FONT_FAMILY, UiTheme};
 
 use crate::controller::{self, RuntimeGate};
@@ -130,6 +132,11 @@ struct Shell {
 
     adb_input: Entity<InputState>,
     address_input: Entity<InputState>,
+    expanded: Option<TaskType>,
+    stage_input: Entity<InputState>,
+    times_input: Entity<InputState>,
+    medicine_input: Entity<InputState>,
+    stone_input: Entity<InputState>,
     history_open: bool,
     detected: Option<String>,
 
@@ -152,10 +159,13 @@ impl Shell {
             config_path,
             config,
         } = startup;
-        let (config, config_error) = match config {
+        let (mut config, config_error) = match config {
             Ok(config) => (Some(config), None),
             Err(error) => (None, Some(error)),
         };
+        if let Some(config) = config.as_mut() {
+            config.ensure_default_queue();
+        }
 
         let (layout, layout_error) = match (&config, env.config_path()) {
             (Some(config), Ok(_)) => match RuntimeLayout::resolve(config, &env) {
@@ -200,6 +210,53 @@ impl Shell {
                 }
             });
 
+        let fight = config
+            .as_ref()
+            .and_then(|config| {
+                config
+                    .tasks
+                    .iter()
+                    .find(|task| task.task_type == TaskType::Fight.as_str())
+            })
+            .map(|task| TaskSpec::from_params(TaskType::Fight, &task.params))
+            .unwrap_or(TaskSpec::default_for(TaskType::Fight));
+        let fight = match fight {
+            TaskSpec::Fight(params) => params,
+            _ => FightParams::default_for_queue(),
+        };
+
+        let stage_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(ui_kit::t!("queue.params.stage.placeholder"))
+                .default_value(fight.stage.clone())
+        });
+        let times_input = cx.new(|cx| {
+            InputState::new(window, cx).default_value(
+                fight
+                    .times
+                    .map(|times| times.to_string())
+                    .unwrap_or_default(),
+            )
+        });
+        let medicine_input = cx
+            .new(|cx| InputState::new(window, cx).default_value(fight.medicine.max(1).to_string()));
+        let stone_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(fight.stone.max(1).to_string()));
+
+        let fight_subscriptions = [&stage_input, &times_input, &medicine_input, &stone_input]
+            .into_iter()
+            .map(|input| {
+                cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                    if matches!(
+                        event,
+                        InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }
+                    ) {
+                        this.sync_fight_inputs(cx);
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
         let writer = config_path
             .clone()
             .map(|path| maa4linux::config::ConfigWriter::spawn(path, DEFAULT_DEBOUNCE));
@@ -225,12 +282,21 @@ impl Shell {
             save_error: None,
             adb_input,
             address_input,
+            expanded: None,
+            stage_input,
+            times_input,
+            medicine_input,
+            stone_input,
             history_open: false,
             detected: None,
             probe: ProbeState::Idle,
             probe_job: None,
             copied_command: false,
-            _subscriptions: vec![adb_subscription, address_subscription],
+            _subscriptions: {
+                let mut subscriptions = vec![adb_subscription, address_subscription];
+                subscriptions.extend(fight_subscriptions);
+                subscriptions
+            },
         }
     }
 
@@ -281,7 +347,8 @@ impl Shell {
         };
 
         match Config::load(&path) {
-            Ok(config) => {
+            Ok(mut config) => {
+                config.ensure_default_queue();
                 self.set_input(
                     &self.adb_input,
                     config.connection.adb_path.clone(),
@@ -306,6 +373,7 @@ impl Shell {
                 }
                 self.config = Some(config);
                 self.config_error = None;
+                self.push_fight_inputs(window, cx);
                 if self.writer.is_none() {
                     self.writer = Some(maa4linux::config::ConfigWriter::spawn(
                         path,
@@ -353,6 +421,198 @@ impl Shell {
         }
         config.connection.address = value;
         self.schedule_save();
+    }
+
+    fn toggle_expanded(&mut self, kind: TaskType, cx: &mut Context<Self>) {
+        self.expanded = if self.expanded == Some(kind) {
+            None
+        } else {
+            Some(kind)
+        };
+        cx.notify();
+    }
+
+    fn task_mut(&mut self, kind: TaskType) -> Option<&mut TaskConfig> {
+        self.config
+            .as_mut()?
+            .tasks
+            .iter_mut()
+            .find(|task| task.task_type == kind.as_str())
+    }
+
+    /// Rewrite one card's params while keeping keys this client does not
+    /// manage, then persist. Returns false when the card is missing.
+    fn edit_task(&mut self, kind: TaskType, edit: impl FnOnce(&mut TaskSpec)) -> bool {
+        let Some(task) = self.task_mut(kind) else {
+            return false;
+        };
+        let old = task.params.clone();
+        let mut spec = TaskSpec::from_params(kind, &old);
+        edit(&mut spec);
+        task.params = spec.merge_params(&old);
+        self.schedule_save();
+        true
+    }
+
+    fn set_enabled(&mut self, kind: TaskType, enabled: bool, cx: &mut Context<Self>) {
+        let Some(task) = self.task_mut(kind) else {
+            return;
+        };
+        if task.enabled == enabled {
+            return;
+        }
+        task.enabled = enabled;
+        self.schedule_save();
+        cx.notify();
+    }
+
+    fn set_client_type(&mut self, client_type: &'static str, cx: &mut Context<Self>) {
+        if self.edit_task(TaskType::StartUp, move |spec| {
+            if let TaskSpec::StartUp(params) = spec {
+                params.client_type = client_type.to_owned();
+            }
+        }) {
+            cx.notify();
+        }
+    }
+
+    fn set_start_game(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.edit_task(TaskType::StartUp, move |spec| {
+            if let TaskSpec::StartUp(params) = spec {
+                params.start_game_enabled = enabled;
+            }
+        }) {
+            cx.notify();
+        }
+    }
+
+    fn set_times_enabled(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit_task(TaskType::Fight, move |spec| {
+            if let TaskSpec::Fight(params) = spec {
+                params.times = if enabled {
+                    Some(params.times.unwrap_or(1).max(1))
+                } else {
+                    None
+                };
+            }
+        }) {
+            self.push_fight_inputs(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn set_medicine_enabled(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit_task(TaskType::Fight, move |spec| {
+            if let TaskSpec::Fight(params) = spec {
+                params.medicine = if enabled { params.medicine.max(1) } else { 0 };
+            }
+        }) {
+            self.push_fight_inputs(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn set_stone_enabled(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit_task(TaskType::Fight, move |spec| {
+            if let TaskSpec::Fight(params) = spec {
+                params.stone = if enabled { params.stone.max(1) } else { 0 };
+            }
+        }) {
+            self.push_fight_inputs(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn set_series(&mut self, series: i32, cx: &mut Context<Self>) {
+        if self.edit_task(TaskType::Fight, move |spec| {
+            if let TaskSpec::Fight(params) = spec {
+                params.series = Some(series);
+            }
+        }) {
+            cx.notify();
+        }
+    }
+
+    fn fight_params(&self) -> FightParams {
+        let Some(task) = self.config.as_ref().and_then(|config| {
+            config
+                .tasks
+                .iter()
+                .find(|task| task.task_type == TaskType::Fight.as_str())
+        }) else {
+            return FightParams::default_for_queue();
+        };
+        match TaskSpec::from_params(TaskType::Fight, &task.params) {
+            TaskSpec::Fight(params) => params,
+            _ => FightParams::default_for_queue(),
+        }
+    }
+
+    fn push_fight_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let params = self.fight_params();
+        self.set_input(&self.stage_input, params.stage, window, cx);
+        self.set_input(
+            &self.times_input,
+            params
+                .times
+                .map(|times| times.to_string())
+                .unwrap_or_default(),
+            window,
+            cx,
+        );
+        self.set_input(
+            &self.medicine_input,
+            params.medicine.max(1).to_string(),
+            window,
+            cx,
+        );
+        self.set_input(
+            &self.stone_input,
+            params.stone.max(1).to_string(),
+            window,
+            cx,
+        );
+    }
+
+    fn sync_fight_inputs(&mut self, cx: &mut Context<Self>) {
+        let stage = self.stage_input.read(cx).value().to_string();
+        let times = self.times_input.read(cx).value().to_string();
+        let medicine = self.medicine_input.read(cx).value().to_string();
+        let stone = self.stone_input.read(cx).value().to_string();
+
+        let Some(task) = self.task_mut(TaskType::Fight) else {
+            return;
+        };
+        let old = task.params.clone();
+        let mut spec = TaskSpec::from_params(TaskType::Fight, &old);
+        let TaskSpec::Fight(params) = &mut spec else {
+            return;
+        };
+        params.stage = stage;
+        if params.times.is_some() {
+            params.times = Some(clamp_number(&times, 1, 999));
+        }
+        if params.medicine > 0 {
+            params.medicine = clamp_number(&medicine, 1, 99);
+        }
+        if params.stone > 0 {
+            params.stone = clamp_number(&stone, 1, 99);
+        }
+        let merged = spec.merge_params(&old);
+        if task.params != merged {
+            task.params = merged;
+            self.schedule_save();
+        }
+    }
+
+    fn move_task(&mut self, from: TaskType, to: TaskType, cx: &mut Context<Self>) {
+        let Some(config) = self.config.as_mut() else {
+            return;
+        };
+        if controller::move_task(&mut config.tasks, from.as_str(), to.as_str()) {
+            self.schedule_save();
+            cx.notify();
+        }
     }
 
     fn schedule_save(&self) {
@@ -677,7 +937,7 @@ impl Shell {
 
     fn content(&self, theme: &UiTheme, cx: &mut Context<Self>) -> AnyElement {
         let page: AnyElement = match self.tab {
-            Tab::OneKey => one_key_page(theme),
+            Tab::OneKey => self.one_key_page(theme, cx),
             Tab::Copilot => coming_page(theme, "copilot.title", "copilot.coming", "copilot.desc"),
             Tab::Tools => coming_page(theme, "tools.title", "tools.coming", "tools.desc"),
             Tab::Settings => self.settings_page(theme, cx),
@@ -690,6 +950,415 @@ impl Shell {
             .p_4()
             .child(page)
             .into_any_element()
+    }
+
+    fn one_key_page(&self, theme: &UiTheme, cx: &mut Context<Self>) -> AnyElement {
+        let tasks: Vec<TaskConfig> = self
+            .config
+            .as_ref()
+            .map(|config| {
+                config
+                    .tasks
+                    .iter()
+                    .filter(|task| TaskType::parse(&task.task_type).is_some())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let cards = tasks
+            .iter()
+            .map(|task| self.queue_card(task, theme, cx))
+            .collect::<Vec<_>>();
+
+        let plan = controller::QueuePlan::from_tasks(&tasks);
+        let pending = if plan.is_empty() {
+            ui_kit::t!("queue.start.empty")
+        } else {
+            let pending = ui_kit::t!("queue.start.pending", plan.tasks.len());
+            if plan.skipped.is_empty() {
+                pending
+            } else {
+                ui_kit::t!("queue.start.skipped", pending, plan.skipped.len())
+            }
+        };
+
+        let start = div()
+            .id("queue-start")
+            .px_4()
+            .py_1()
+            .rounded_md()
+            .bg(theme.color(Token::Border))
+            .text_color(theme.color(Token::TextTertiary))
+            .text_sm()
+            .child(SharedString::from(ui_kit::t!("queue.start")));
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(SharedString::from(ui_kit::t!("onekey.title"))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.color(Token::TextTertiary))
+                            .child(SharedString::from(ui_kit::t!("queue.drag_hint"))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("queue-cards")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .overflow_y_scroll()
+                    .children(cards),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.color(Token::TextTertiary))
+                            .child(SharedString::from(pending)),
+                    )
+                    .child(start),
+            )
+            .into_any_element()
+    }
+
+    fn queue_card(&self, task: &TaskConfig, theme: &UiTheme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(kind) = TaskType::parse(&task.task_type) else {
+            return div().into_any_element();
+        };
+        let spec = TaskSpec::from_params(kind, &task.params);
+        let enabled = task.enabled;
+        let expanded = self.expanded == Some(kind);
+        let hover_bg = theme.color(Token::TitlebarButtonHover);
+        let gear = if expanded { "\u{25be}" } else { "\u{2699}" };
+
+        let header = div()
+            .id(SharedString::from(format!("queue-head-{}", kind.as_str())))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .size(px(8.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(if enabled {
+                        theme.color(Token::Success)
+                    } else {
+                        theme.color(Token::Border)
+                    }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if enabled {
+                        theme.color(Token::TextPrimary)
+                    } else {
+                        theme.color(Token::TextTertiary)
+                    })
+                    .child(SharedString::from(ui_kit::t!(card_name_key(kind)))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_xs()
+                    .text_color(theme.color(Token::TextSecondary))
+                    .child(SharedString::from(self.queue_summary(kind, &spec))),
+            )
+            .child(queue_switch(
+                format!("queue-switch-{}", kind.as_str()),
+                enabled,
+                theme,
+                cx.listener(move |this, _, _, cx| this.set_enabled(kind, !enabled, cx)),
+            ))
+            .child(
+                div()
+                    .id(SharedString::from(format!("queue-gear-{}", kind.as_str())))
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .text_color(theme.color(Token::TextTertiary))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover_bg))
+                    .child(SharedString::from(gear))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(kind, cx))),
+            );
+
+        let ghost_label = SharedString::from(ui_kit::t!(card_name_key(kind)));
+        let ghost_bg = theme.color(Token::CardBg);
+        let ghost_text = theme.color(Token::TextPrimary);
+        let header = header.on_drag(kind, move |_, _, _, cx| {
+            cx.new(|_| DragGhost {
+                label: ghost_label.clone(),
+                bg: ghost_bg,
+                text: ghost_text,
+            })
+        });
+
+        let mut card = div()
+            .id(SharedString::from(format!("queue-card-{}", kind.as_str())))
+            .w_full()
+            .flex_none()
+            .bg(theme.color(Token::CardBg))
+            .border_1()
+            .border_color(theme.color(Token::Border))
+            .rounded_lg()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(header)
+            .on_drop(
+                cx.listener(move |this, from: &TaskType, _, cx| this.move_task(*from, kind, cx)),
+            );
+
+        if expanded {
+            card = card.child(self.queue_card_body(kind, &spec, theme, cx));
+        }
+
+        card.into_any_element()
+    }
+
+    fn queue_card_body(
+        &self,
+        kind: TaskType,
+        spec: &TaskSpec,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let body = match spec {
+            TaskSpec::StartUp(params) => self.startup_body(params, theme, cx),
+            TaskSpec::Fight(params) => self.fight_body(params, theme, cx),
+            _ => self.read_only_body(kind, spec, theme),
+        };
+        div()
+            .border_t_1()
+            .border_color(theme.color(Token::Border))
+            .pt_2()
+            .child(body)
+            .into_any_element()
+    }
+
+    fn startup_body(
+        &self,
+        params: &StartUpParams,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut rows: Vec<AnyElement> = vec![field_label(theme, "queue.params.client_type")];
+        let mut clients = div().flex().flex_wrap().gap_1();
+        for client in CLIENT_TYPES {
+            clients = clients.child(choice_button(
+                format!("queue-client-{client}"),
+                client,
+                params.client_type == client,
+                theme,
+                cx.listener(move |this, _, _, cx| this.set_client_type(client, cx)),
+            ));
+        }
+        rows.push(clients.into_any_element());
+        rows.push(
+            Checkbox::new("queue-startup-start-game")
+                .checked(params.start_game_enabled)
+                .label(SharedString::from(ui_kit::t!("queue.params.start_game")))
+                .on_change(
+                    cx.listener(|this, checked: &bool, _, cx| this.set_start_game(*checked, cx)),
+                )
+                .into_any_element(),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn fight_body(
+        &self,
+        params: &FightParams,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let times_on = params.times.is_some();
+        let medicine_on = params.medicine > 0;
+        let stone_on = params.stone > 0;
+
+        let mut rows: Vec<AnyElement> = vec![
+            field_label(theme, "queue.params.stage"),
+            Input::new(&self.stage_input).w_full().into_any_element(),
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Checkbox::new("queue-fight-times")
+                        .checked(times_on)
+                        .label(SharedString::from(ui_kit::t!("queue.params.times")))
+                        .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                            this.set_times_enabled(*checked, window, cx)
+                        })),
+                )
+                .when(times_on, |this| {
+                    this.child(div().w(px(80.)).child(Input::new(&self.times_input)))
+                })
+                .into_any_element(),
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Checkbox::new("queue-fight-medicine")
+                        .checked(medicine_on)
+                        .label(SharedString::from(ui_kit::t!("queue.params.medicine")))
+                        .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                            this.set_medicine_enabled(*checked, window, cx)
+                        })),
+                )
+                .when(medicine_on, |this| {
+                    this.child(div().w(px(80.)).child(Input::new(&self.medicine_input)))
+                })
+                .into_any_element(),
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Checkbox::new("queue-fight-stone")
+                        .checked(stone_on)
+                        .label(SharedString::from(ui_kit::t!("queue.params.stone")))
+                        .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                            this.set_stone_enabled(*checked, window, cx)
+                        })),
+                )
+                .when(stone_on, |this| {
+                    this.child(div().w(px(80.)).child(Input::new(&self.stone_input)))
+                })
+                .into_any_element(),
+            field_label(theme, "queue.params.series"),
+        ];
+
+        let current = params.series.unwrap_or(0);
+        let mut series = div().flex().flex_wrap().gap_1();
+        for value in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, -1] {
+            let label = match value {
+                -1 => ui_kit::t!("queue.series.no_switch"),
+                0 => ui_kit::t!("queue.series.auto"),
+                value => value.to_string(),
+            };
+            series = series.child(choice_button(
+                format!("queue-series-{value}"),
+                label,
+                current == value,
+                theme,
+                cx.listener(move |this, _, _, cx| this.set_series(value, cx)),
+            ));
+        }
+        rows.push(series.into_any_element());
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn read_only_body(&self, kind: TaskType, spec: &TaskSpec, theme: &UiTheme) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_xs()
+            .text_color(theme.color(Token::TextSecondary))
+            .child(SharedString::from(self.queue_summary(kind, spec)))
+            .child(
+                div()
+                    .text_color(theme.color(Token::TextTertiary))
+                    .child(SharedString::from(ui_kit::t!("queue.read_only"))),
+            )
+            .into_any_element()
+    }
+
+    fn queue_summary(&self, _kind: TaskType, spec: &TaskSpec) -> String {
+        match spec {
+            TaskSpec::StartUp(params) => ui_kit::t!(
+                "queue.summary.startup",
+                params.client_type,
+                queue_on_off(params.start_game_enabled)
+            ),
+            TaskSpec::Fight(params) => {
+                let stage = if params.stage.is_empty() {
+                    ui_kit::t!("queue.stage.empty")
+                } else {
+                    params.stage.clone()
+                };
+                let times = match params.times {
+                    Some(times) => ui_kit::t!("queue.times.limited", times),
+                    None => ui_kit::t!("queue.times.unlimited"),
+                };
+                ui_kit::t!("queue.summary.fight", stage, times)
+            }
+            TaskSpec::Infrast(params) => {
+                let mode = match params.mode {
+                    InfrastMode::Default => ui_kit::t!("queue.summary.infrast.default"),
+                    InfrastMode::Rotation => ui_kit::t!("queue.summary.infrast.rotation"),
+                };
+                ui_kit::t!(
+                    "queue.summary.infrast",
+                    mode,
+                    ui_kit::t!(drone_label_key(params.drones))
+                )
+            }
+            TaskSpec::Recruit(params) => {
+                let confirm = if params.confirm_four_star {
+                    ui_kit::t!("queue.summary.recruit.confirm")
+                } else {
+                    ui_kit::t!("queue.summary.recruit.all")
+                };
+                ui_kit::t!("queue.summary.recruit", params.times, confirm)
+            }
+            TaskSpec::Mall(params) => ui_kit::t!(
+                "queue.summary.mall",
+                queue_on_off(params.only_buy_discount),
+                queue_on_off(params.visit_friends)
+            ),
+            TaskSpec::Award(params) => ui_kit::t!(
+                "queue.summary.award",
+                queue_on_off(params.award),
+                queue_on_off(params.mail)
+            ),
+        }
     }
 
     fn settings_page(&self, theme: &UiTheme, cx: &mut Context<Self>) -> AnyElement {
@@ -1502,33 +2171,128 @@ fn blocked_layout_with_install(
         .into_any_element()
 }
 
-fn one_key_page(theme: &UiTheme) -> AnyElement {
+fn choice_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    theme: &UiTheme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let (bg, text) = if active {
+        (
+            theme.color(Token::Accent),
+            theme.color(Token::TabActiveText),
+        )
+    } else {
+        (theme.color(Token::PanelBg), theme.color(Token::TextPrimary))
+    };
+    let hover = theme.color(Token::AccentHover);
+
     div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .child(
-            div()
-                .text_2xl()
-                .font_weight(gpui::FontWeight::BOLD)
-                .child(SharedString::from(ui_kit::t!("onekey.title"))),
-        )
-        .child(
-            div()
-                .flex_1()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .border_1()
-                .border_dashed()
-                .border_color(theme.color(Token::Border))
-                .rounded_lg()
-                .text_color(theme.color(Token::TextTertiary))
-                .child(SharedString::from(ui_kit::t!("onekey.empty"))),
-        )
+        .id(id)
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(bg)
+        .text_color(text)
+        .text_xs()
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(label.into())
+        .on_click(on_click)
         .into_any_element()
+}
+
+fn queue_switch(
+    id: impl Into<gpui::ElementId>,
+    on: bool,
+    theme: &UiTheme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let track = if on {
+        theme.color(Token::SwitchOn)
+    } else {
+        theme.color(Token::SwitchOff)
+    };
+    let knob = theme.color(Token::CardBg);
+
+    div()
+        .id(id)
+        .w(px(34.))
+        .h(px(20.))
+        .flex_none()
+        .rounded_full()
+        .bg(track)
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .child(
+            div()
+                .size(px(16.))
+                .rounded_full()
+                .bg(knob)
+                .when(on, |this| this.ml(px(16.)))
+                .when(!on, |this| this.ml(px(2.))),
+        )
+        .on_click(on_click)
+        .into_any_element()
+}
+
+struct DragGhost {
+    label: SharedString,
+    bg: Hsla,
+    text: Hsla,
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(self.bg)
+            .text_sm()
+            .text_color(self.text)
+            .child(self.label.clone())
+    }
+}
+
+fn card_name_key(kind: TaskType) -> &'static str {
+    match kind {
+        TaskType::StartUp => "queue.card.startup",
+        TaskType::Fight => "queue.card.fight",
+        TaskType::Infrast => "queue.card.infrast",
+        TaskType::Recruit => "queue.card.recruit",
+        TaskType::Mall => "queue.card.mall",
+        TaskType::Award => "queue.card.award",
+    }
+}
+
+fn drone_label_key(drones: DroneUse) -> &'static str {
+    match drones {
+        DroneUse::Money => "queue.drones.money",
+        DroneUse::NotUse => "queue.drones.not_use",
+        DroneUse::SyntheticJade => "queue.drones.synthetic_jade",
+        DroneUse::CombatRecord => "queue.drones.combat_record",
+        DroneUse::PureGold => "queue.drones.pure_gold",
+        DroneUse::OriginStone => "queue.drones.origin_stone",
+        DroneUse::Chip => "queue.drones.chip",
+    }
+}
+
+fn queue_on_off(on: bool) -> String {
+    if on {
+        ui_kit::t!("queue.on")
+    } else {
+        ui_kit::t!("queue.off")
+    }
+}
+
+fn clamp_number(text: &str, min: i32, max: i32) -> i32 {
+    text.trim()
+        .parse::<i64>()
+        .map(|value| value.clamp(min as i64, max as i64) as i32)
+        .unwrap_or(min)
 }
 
 fn tab_hover_text(active: bool, text: gpui::Hsla, accent: gpui::Hsla) -> gpui::Hsla {
