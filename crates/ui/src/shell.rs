@@ -1353,6 +1353,59 @@ impl Shell {
             .map(|task| self.queue_card(task, theme, cx))
             .collect::<Vec<_>>();
 
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(SharedString::from(ui_kit::t!("onekey.title"))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.color(Token::TextTertiary))
+                            .child(SharedString::from(ui_kit::t!("queue.drag_hint"))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("queue-cards")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .overflow_y_scroll()
+                    .children(cards),
+            )
+            .into_any_element()
+    }
+
+    fn run_bar(&self, theme: &UiTheme, cx: &mut Context<Self>) -> AnyElement {
+        let tasks: Vec<TaskConfig> = self
+            .config
+            .as_ref()
+            .map(|config| {
+                config
+                    .tasks
+                    .iter()
+                    .filter(|task| TaskType::parse(&task.task_type).is_some())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let plan = controller::QueuePlan::from_tasks(&tasks);
         let pending = if plan.is_empty() {
             ui_kit::t!("queue.start.empty")
@@ -1435,97 +1488,65 @@ impl Shell {
             .child(SharedString::from(ui_kit::t!("queue.rebuild")));
 
         div()
-            .size_full()
+            .flex_none()
+            .w_full()
+            .px_4()
+            .pb_4()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .child(
                 div()
-                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(SharedString::from(ui_kit::t!("onekey.title"))),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.color(Token::TextTertiary))
-                            .child(SharedString::from(ui_kit::t!("queue.drag_hint"))),
-                    ),
-            )
-            .child(
-                div()
-                    .id("queue-cards")
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .overflow_y_scroll()
-                    .children(cards),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+                    // Keep status and pending on one row. A nested column here
+                    // makes gpui lay the footer out against the content height,
+                    // leaving paint and click hitboxes ~35px apart at 800x600.
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap_3()
+                            .gap_2()
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(theme.color(Token::TextPrimary))
-                                            .child(SharedString::from(status)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.color(Token::TextTertiary))
-                                            .child(SharedString::from(pending)),
-                                    ),
+                                    .text_sm()
+                                    .text_color(theme.color(Token::TextPrimary))
+                                    .child(SharedString::from(status)),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .when(state.is_active(), |this| this.child(stop))
-                                    .child(start),
+                                    .text_xs()
+                                    .text_color(theme.color(Token::TextTertiary))
+                                    .child(SharedString::from(pending)),
                             ),
                     )
-                    .when_some(message, |this, message| {
-                        this.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_xs()
-                                        .text_color(theme.color(Token::Error))
-                                        .child(SharedString::from(message)),
-                                )
-                                .when(self.run.needs_recovery(), |this| this.child(rebuild)),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(state.is_active(), |this| this.child(stop))
+                            .child(start),
+                    ),
             )
+            .when_some(message, |this, message| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(theme.color(Token::Error))
+                                .child(SharedString::from(message)),
+                        )
+                        .when(self.run.needs_recovery(), |this| this.child(rebuild)),
+                )
+            })
             .into_any_element()
     }
 
@@ -2372,6 +2393,9 @@ impl Render for Shell {
                     .flex_col()
                     .child(self.tab_bar(&theme, cx))
                     .child(self.content(&theme, cx))
+                    .when(self.tab == Tab::OneKey, |this| {
+                        this.child(self.run_bar(&theme, cx))
+                    })
                     .into_any_element(),
             }
         };
