@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/app", "crates/maa"]
+members = ["crates/app", "crates/maa", "crates/ui", "crates/ui-kit"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,9 @@ repository = "https://github.com/imyifeng/Maa4Linux"
 
 [workspace.dependencies]
 crossbeam-channel = "0.5"
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui-component = "0.13"
+gpui-pre-platform = { version = "=0.3.16", features = ["wayland", "x11"] }
 flate2 = "1"
 libc = "0.2"
 maa-sys = { git = "https://github.com/MaaAssistantArknights/maa-cli", rev = "0a2b85d7" }

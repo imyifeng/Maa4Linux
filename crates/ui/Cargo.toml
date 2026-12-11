@@ -1,0 +1,19 @@
+[package]
+name = "maa4linux-gui"
+description = "GPUI desktop client for Maa4Linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "maa4linux-gui"
+path = "src/main.rs"
+
+[dependencies]
+maa4linux = { path = "../app" }
+gpui.workspace = true
+gpui-pre-platform.workspace = true
+maa = { path = "../maa" }
+ui-kit = { path = "../ui-kit" }
