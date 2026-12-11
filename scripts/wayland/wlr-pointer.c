@@ -141,6 +141,19 @@ static void drag_between(struct wl_display *display, uint32_t x1, uint32_t y1,
     sleep_ms(120);
 }
 
+static void scroll_at(struct wl_display *display, uint32_t x, uint32_t y,
+                     int steps)
+{
+    move_to(display, x, y);
+    sleep_ms(50);
+    zwlr_virtual_pointer_v1_axis_discrete(pointer, now_ms(),
+                                           WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                           (double)steps * 15.0, steps);
+    frame();
+    wl_display_roundtrip(display);
+    sleep_ms(150);
+}
+
 static uint32_t parse_u32(const char *text, const char *what)
 {
     char *end = NULL;
@@ -162,6 +175,7 @@ static void usage(FILE *stream)
             "  move X Y\n"
             "  click X Y\n"
             "  drag X1 Y1 X2 Y2\n"
+            "  scroll X Y STEPS\n"
             "  down [BUTTON]\n"
             "  up [BUTTON]\n");
 }
@@ -236,6 +250,12 @@ int main(int argc, char **argv)
             uint32_t y2 = parse_u32(argv[arg++], "y2");
 
             drag_between(display, x1, y1, x2, y2);
+        } else if (strcmp(command, "scroll") == 0 && arg + 2 < argc) {
+            uint32_t x = parse_u32(argv[arg++], "x");
+            uint32_t y = parse_u32(argv[arg++], "y");
+            int steps = (int)strtol(argv[arg++], NULL, 10);
+
+            scroll_at(display, x, y, steps);
         } else if (strcmp(command, "down") == 0) {
             uint32_t code = arg < argc ? parse_u32(argv[arg++], "button")
                                        : BTN_LEFT;

@@ -15,8 +15,8 @@
 #   scripts/gui-smoke-labwc.sh [--app PATH] [--out DIR] [--width N]
 #                              [--height N] [--wait SECONDS] [--runtime PATH]
 #                              [--keep] [--click X,Y] [--drag X1,Y1,X2,Y2]
-#                              [--type TEXT] [--key KEY] [--sleep SECONDS]
-#                              [--shot NAME]...
+#                              [--scroll X,Y,STEPS] [--type TEXT] [--key KEY]
+#                              [--sleep SECONDS] [--shot NAME]...
 #
 # Actions run in the order given; a final shot.png is taken when no --shot is
 # used. Screenshots are written to <out>. With --keep, the private session
@@ -29,7 +29,7 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -56,6 +56,7 @@ while (($#)); do
         --runtime) RUNTIME_ROOT="${2:?--runtime needs a path}"; shift 2 ;;
         --click) ACTIONS+=("click:${2:?--click needs X,Y}"); shift 2 ;;
         --drag) ACTIONS+=("drag:${2:?--drag needs X1,Y1,X2,Y2}"); shift 2 ;;
+        --scroll) ACTIONS+=("scroll:${2:?--scroll needs X,Y,STEPS}"); shift 2 ;;
         --type) ACTIONS+=("type:${2:?--type needs text}"); shift 2 ;;
         --key) ACTIONS+=("key:${2:?--key needs a key name}"); shift 2 ;;
         --sleep) ACTIONS+=("sleep:${2:?--sleep needs seconds}"); shift 2 ;;
@@ -266,6 +267,16 @@ for action in "${ACTIONS[@]}"; do
             ((pointer_built)) || { build_pointer; pointer_built=1; }
             "$POINTER" --width "$WIDTH" --height "$HEIGHT" \
                 drag "$x1" "$y1" "$x2" "$y2"
+            ;;
+        scroll)
+            IFS=, read -r x y steps <<<"$value"
+            if [[ -z "${x:-}" || -z "${y:-}" || ! "${steps:-}" =~ ^-?[0-9]+$ ]]; then
+                echo "invalid --scroll value: $value" >&2
+                exit 2
+            fi
+            ((pointer_built)) || { build_pointer; pointer_built=1; }
+            "$POINTER" --width "$WIDTH" --height "$HEIGHT" \
+                scroll "$x" "$y" "$steps"
             ;;
         type)
             # A small inter-key delay keeps gpui's Input from dropping keys.

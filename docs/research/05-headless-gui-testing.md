@@ -113,6 +113,7 @@ scripts/gui-smoke-labwc.sh --wait 2 \
 
 - `--click X,Y`：在输出坐标处左键单击；
 - `--drag X1,Y1,X2,Y2`：从起点按下、拖到终点、松开；
+- `--scroll X,Y,STEPS`：在坐标处滚动滚轮，正数向下、负数向上；
 - `--type TEXT` / `--key KEY`：经 `wtype` 发键盘输入；
 - `--sleep SECONDS`：等待渲染或异步动作；
 - `--shot NAME`：截图到 `<out>/NAME.png`（默认 `.dev/gui-smoke/`）。
@@ -127,7 +128,8 @@ scripts/gui-smoke-labwc.sh --wait 2 \
   用户的 `~/.config/labwc`，`MAA4LINUX_DATA_DIR` 也指向临时目录。
 - `wtype` 通过 `zwlr_virtual_keyboard_v1` 发键；指针通过仓库自带的
   `scripts/wayland/wlr-pointer.c` 注入（`zwlr_virtual_pointer_v1`），不需要 AUR 的
-  `wlrctl`。helper 在脚本运行时用 `wayland-scanner` 现场编译，用完即删。
+  `wlrctl`。helper 在脚本运行时用 `wayland-scanner` 现场编译，用完即删。滚轮走
+  `axis_discrete`：gpui 在 `axis_source=wheel` 时会忽略连续的 `axis` 事件。
 - 截图用 `grim -o <output>`，与鼠标/键盘注入共用同一个私有 session。
 
 限制：这套环境是 wlroots，不是 KWin。`app_id`、CSD、KWin 规则等 KDE 专属行为仍要
