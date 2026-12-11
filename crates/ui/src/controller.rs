@@ -82,6 +82,17 @@ pub fn move_task(tasks: &mut Vec<TaskConfig>, from: &str, to: &str) -> bool {
     true
 }
 
+/// Move the facility at `from` into the slot at `to`, keeping every other
+/// facility in order. Returns true when the order actually changed.
+pub fn move_facility(order: &mut Vec<String>, from: usize, to: usize) -> bool {
+    if from == to || from >= order.len() || to >= order.len() {
+        return false;
+    }
+    let facility = order.remove(from);
+    order.insert(to, facility);
+    true
+}
+
 /// How long a stop may stay unacknowledged before the UI reports it.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -686,6 +697,25 @@ mod tests {
                 TaskType::Award.as_str(),
             ]
         );
+    }
+
+    #[test]
+    fn moving_a_facility_reorders_the_list_in_place() {
+        let mut order: Vec<String> = ["Power", "Office", "Control", "Trade"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        assert!(move_facility(&mut order, 3, 0));
+        assert_eq!(order, ["Trade", "Power", "Office", "Control"]);
+
+        assert!(move_facility(&mut order, 0, 2));
+        assert_eq!(order, ["Power", "Office", "Trade", "Control"]);
+
+        assert!(!move_facility(&mut order, 1, 1));
+        assert!(!move_facility(&mut order, 9, 0));
+        assert!(!move_facility(&mut order, 0, 9));
+        assert_eq!(order, ["Power", "Office", "Trade", "Control"]);
     }
 
     #[test]

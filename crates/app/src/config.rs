@@ -1022,6 +1022,65 @@ mod tests {
     }
 
     #[test]
+    fn the_four_task_card_params_round_trip_and_keep_unknown_keys() {
+        let config = Config::parse(
+            r#"{
+                "version": 2,
+                "tasks": [
+                    {
+                        "type": "Recruit",
+                        "params": {"times": 6, "confirm": [3, 4, 5, 6], "future_recruit": 1}
+                    },
+                    {
+                        "type": "Infrast",
+                        "params": {
+                            "mode": 20000,
+                            "facility": ["Trade", "Power", "Dorm"],
+                            "drones": "PureGold",
+                            "future_infrast": {"plan": "custom"}
+                        }
+                    },
+                    {
+                        "type": "Mall",
+                        "params": {"only_buy_discount": true, "visit_friends": false, "future_mall": [1]}
+                    },
+                    {
+                        "type": "Award",
+                        "params": {"award": false, "mail": true, "future_award": "keep"}
+                    }
+                ]
+            }"#,
+        )
+        .expect("valid config");
+
+        let reparsed = Config::parse(&config.to_json()).expect("round-trip");
+        assert_eq!(reparsed, config);
+
+        assert_eq!(reparsed.tasks[0].params["times"], json!(6));
+        assert_eq!(reparsed.tasks[0].params["confirm"], json!([3, 4, 5, 6]));
+        assert_eq!(reparsed.tasks[0].params["future_recruit"], json!(1));
+
+        assert_eq!(reparsed.tasks[1].params["mode"], json!(20_000));
+        assert_eq!(
+            reparsed.tasks[1].params["facility"],
+            json!(["Trade", "Power", "Dorm"])
+        );
+        assert_eq!(reparsed.tasks[1].params["drones"], json!("PureGold"));
+        assert_eq!(
+            reparsed.tasks[1].params["future_infrast"],
+            json!({"plan": "custom"})
+        );
+
+        assert_eq!(reparsed.tasks[2].params["only_buy_discount"], json!(true));
+        assert_eq!(reparsed.tasks[2].params["visit_friends"], json!(false));
+        assert_eq!(reparsed.tasks[2].params["future_mall"], json!([1]));
+
+        assert_eq!(reparsed.tasks[3].params["award"], json!(false));
+        assert_eq!(reparsed.tasks[3].params["mail"], json!(true));
+        assert_eq!(reparsed.tasks[3].params["future_award"], json!("keep"));
+    }
+
+    #[test]
     fn v2_timeout_field_is_parsed_and_written() {
         let config =
             Config::parse(r#"{"version":2,"connection":{"timeout":12}}"#).expect("valid config");
