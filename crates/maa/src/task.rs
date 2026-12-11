@@ -13,6 +13,7 @@
 //! Values are strings in double (or single) quotes, integers, or `true` /
 //! `false`. Invalid combinations are rejected here, before any core call.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde_json::{Map, Value, json};
@@ -341,7 +342,7 @@ const INFRAST_KEYS: &[&str] = &[
     "dorm_trust_enabled",
     "reception_message_board",
     "reception_clue_exchange",
-    "reception_clue_communication",
+    "reception_clue_collect",
     "continue_training",
 ];
 const RECRUIT_KEYS: &[&str] = &[
@@ -512,6 +513,15 @@ impl InfrastParams {
                 "facility 不能为空",
             ));
         }
+        let mut seen = HashSet::new();
+        for name in &self.facility {
+            if !seen.insert(name) {
+                return Err(TaskSpecError::invalid(
+                    TaskType::Infrast,
+                    format!("facility 不能重复：{name}"),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -526,7 +536,7 @@ impl InfrastParams {
             "dorm_trust_enabled": true,
             "reception_message_board": true,
             "reception_clue_exchange": true,
-            "reception_clue_communication": true,
+            "reception_clue_collect": true,
             "continue_training": false,
         })
     }
@@ -559,8 +569,9 @@ impl RecruitParams {
             .get("times")
             .and_then(Value::as_i64)
             .and_then(|value| i32::try_from(value).ok())
-            .filter(|value| *value >= 0)
         {
+            // Keep an out-of-range value so `validate` can reject it instead
+            // of silently editing the user's config on load.
             params.times = times;
         }
         if let Some(confirm) = object.get("confirm").and_then(Value::as_array) {
@@ -573,10 +584,10 @@ impl RecruitParams {
     }
 
     fn validate(&self) -> Result<(), TaskSpecError> {
-        if self.times < 0 {
+        if self.times <= 0 {
             return Err(TaskSpecError::invalid(
                 TaskType::Recruit,
-                "times 不能为负数",
+                "times 必须大于 0",
             ));
         }
         Ok(())
@@ -1498,5 +1509,100 @@ mod tests {
 
         let valid = TaskSpec::Fight(FightParams::new("1-7", 6));
         assert_eq!(valid.validate(), Ok(()));
+    }
+
+    #[test]
+    fn recruit_times_must_be_positive_and_confirmation_follows_the_checkbox() {
+        for times in [0, -1] {
+            let spec = TaskSpec::from_params(TaskType::Recruit, &json!({ "times": times }));
+            assert!(spec.validate().is_err(), "times={times} must be rejected");
+        }
+
+        let valid = TaskSpec::from_params(TaskType::Recruit, &json!({ "times": 1 }));
+        assert_eq!(valid.validate(), Ok(()));
+        assert_eq!(valid.params_json()["times"], json!(1));
+
+        let confirmed = TaskSpec::Recruit(RecruitParams {
+            times: 7,
+            confirm_four_star: true,
+        });
+        assert_eq!(confirmed.params_json()["confirm"], json!([4, 5, 6]));
+
+        let relaxed = TaskSpec::Recruit(RecruitParams {
+            times: 7,
+            confirm_four_star: false,
+        });
+        assert_eq!(relaxed.params_json()["confirm"], json!([3, 4, 5, 6]));
+    }
+
+    #[test]
+    fn infrast_rejects_empty_and_duplicate_facilities() {
+        let empty = TaskSpec::Infrast(InfrastParams {
+            facility: Vec::new(),
+            ..InfrastParams::default()
+        });
+        assert!(empty.validate().is_err());
+
+        let duplicate = TaskSpec::Infrast(InfrastParams {
+            facility: vec!["Power".to_owned(), "Trade".to_owned(), "Power".to_owned()],
+            ..InfrastParams::default()
+        });
+        assert!(duplicate.validate().is_err());
+
+        assert_eq!(TaskSpec::default_for(TaskType::Infrast).validate(), Ok(()));
+    }
+
+    #[test]
+    fn infrast_mode_and_drones_use_the_core_vocabulary() {
+        assert_eq!(InfrastMode::parse(0), Some(InfrastMode::Default));
+        assert_eq!(InfrastMode::parse(20_000), Some(InfrastMode::Rotation));
+        assert_eq!(InfrastMode::parse(10_000), None);
+        assert_eq!(InfrastMode::Default.code(), 0);
+        assert_eq!(InfrastMode::Rotation.code(), 20_000);
+
+        let expected = [
+            "Money",
+            "_NotUse",
+            "SyntheticJade",
+            "CombatRecord",
+            "PureGold",
+            "OriginStone",
+            "Chip",
+        ];
+        let actual: Vec<&str> = DroneUse::ALL.iter().map(|drone| drone.as_str()).collect();
+        assert_eq!(actual, expected);
+        for drone in DroneUse::ALL {
+            assert_eq!(DroneUse::parse(drone.as_str()), Some(drone));
+        }
+        assert_eq!(DroneUse::parse("Unknown"), None);
+    }
+
+    #[test]
+    fn infrast_facility_order_round_trips_through_params() {
+        let order = vec!["Trade".to_owned(), "Power".to_owned(), "Dorm".to_owned()];
+        let spec = TaskSpec::Infrast(InfrastParams {
+            facility: order.clone(),
+            drones: DroneUse::PureGold,
+            mode: InfrastMode::Rotation,
+        });
+        let json = spec.params_json();
+        assert_eq!(json["facility"], json!(order));
+        assert_eq!(json["drones"], json!("PureGold"));
+        assert_eq!(json["mode"], json!(20_000));
+
+        let reloaded = TaskSpec::from_params(TaskType::Infrast, &json);
+        assert_eq!(reloaded, spec);
+    }
+
+    #[test]
+    fn the_four_editable_cards_start_out_valid() {
+        for task in [
+            TaskType::Recruit,
+            TaskType::Infrast,
+            TaskType::Mall,
+            TaskType::Award,
+        ] {
+            assert_eq!(TaskSpec::default_for(task).validate(), Ok(()), "{task}");
+        }
     }
 }

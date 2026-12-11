@@ -13,8 +13,9 @@ use gpui::{
     Subscription, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
 };
 use maa::{
-    CLIENT_TYPES, ConnectState, CoreConfig, DroneUse, FightParams, InfrastMode, RealCoreFactory,
-    Session, SessionEvent, StartUpParams, TaskSpec, TaskType, TouchMode,
+    AwardParams, CLIENT_TYPES, ConnectState, CoreConfig, DroneUse, FightParams, InfrastMode,
+    InfrastParams, MallParams, RealCoreFactory, RecruitParams, Session, SessionEvent,
+    StartUpParams, TaskSpec, TaskType, TouchMode,
 };
 use maa4linux::autostart;
 use maa4linux::config::{Config, DEFAULT_DEBOUNCE, TaskConfig, ThemeMode};
@@ -22,7 +23,8 @@ use maa4linux::connect::{self, ConnectionReport, RUNTIME_INSTALL_COMMAND};
 use maa4linux::paths::{Env, RuntimeLayout};
 use maa4linux::runtime::{self, RealCoreLoader};
 use ui_kit::widgets::{
-    Checkbox, Disableable, Input, InputEvent, InputState, Notification, Root, Switch, WindowExt,
+    Checkbox, Disableable, IndexPath, Input, InputEvent, InputState, Notification, Root,
+    SearchableVec, Select, SelectEvent, SelectState, Switch, WindowExt,
 };
 use ui_kit::{MONO_FONT_FAMILY, Token, UI_FONT_FAMILY, UiTheme};
 
@@ -138,6 +140,9 @@ enum RunSignal {
     StopRejected(String),
 }
 
+/// A dropdown whose items are already-localised labels.
+type CardSelect = SelectState<SearchableVec<String>>;
+
 /// A toast queued on the UI thread; `render` hands it to the notification
 /// overlay, which is the only place a [`Window`] is available.
 #[derive(Debug, Clone)]
@@ -149,7 +154,6 @@ enum Toast {
 struct Shell {
     decorations: Decorations,
     tab: Tab,
-
     env: Env,
     config_path: Option<PathBuf>,
     config: Option<Config>,
@@ -168,6 +172,9 @@ struct Shell {
     times_input: Entity<InputState>,
     medicine_input: Entity<InputState>,
     stone_input: Entity<InputState>,
+    recruit_times_input: Entity<InputState>,
+    infrast_mode_select: Entity<CardSelect>,
+    infrast_drone_select: Entity<CardSelect>,
     history_open: bool,
     detected: Option<String>,
 
@@ -306,6 +313,70 @@ impl Shell {
         let stone_input =
             cx.new(|cx| InputState::new(window, cx).default_value(fight.stone.max(1).to_string()));
 
+        let recruit = config
+            .as_ref()
+            .and_then(|config| {
+                config
+                    .tasks
+                    .iter()
+                    .find(|task| task.task_type == TaskType::Recruit.as_str())
+            })
+            .map(|task| TaskSpec::from_params(TaskType::Recruit, &task.params))
+            .unwrap_or(TaskSpec::default_for(TaskType::Recruit));
+        let recruit = match recruit {
+            TaskSpec::Recruit(params) => params,
+            _ => RecruitParams::default(),
+        };
+        let recruit_times_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(recruit.times.to_string()));
+
+        let infrast = config
+            .as_ref()
+            .and_then(|config| {
+                config
+                    .tasks
+                    .iter()
+                    .find(|task| task.task_type == TaskType::Infrast.as_str())
+            })
+            .map(|task| TaskSpec::from_params(TaskType::Infrast, &task.params))
+            .unwrap_or(TaskSpec::default_for(TaskType::Infrast));
+        let infrast = match infrast {
+            TaskSpec::Infrast(params) => params,
+            _ => InfrastParams::default(),
+        };
+        let mode_labels = vec![
+            ui_kit::t!("queue.summary.infrast.default"),
+            ui_kit::t!("queue.summary.infrast.rotation"),
+        ];
+        let mode_index = match infrast.mode {
+            InfrastMode::Default => 0,
+            InfrastMode::Rotation => 1,
+        };
+        let infrast_mode_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(mode_labels),
+                Some(IndexPath::new(mode_index)),
+                window,
+                cx,
+            )
+        });
+        let drone_labels: Vec<String> = DroneUse::ALL
+            .iter()
+            .map(|drone| ui_kit::t!(drone_label_key(*drone)))
+            .collect();
+        let drone_index = DroneUse::ALL
+            .iter()
+            .position(|drone| *drone == infrast.drones)
+            .unwrap_or(0);
+        let infrast_drone_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(drone_labels),
+                Some(IndexPath::new(drone_index)),
+                window,
+                cx,
+            )
+        });
+
         let fight_subscriptions = [&stage_input, &times_input, &medicine_input, &stone_input]
             .into_iter()
             .map(|input| {
@@ -319,6 +390,49 @@ impl Shell {
                 })
             })
             .collect::<Vec<_>>();
+
+        let recruit_subscription =
+            cx.subscribe(&recruit_times_input, |this, _, event: &InputEvent, cx| {
+                if matches!(
+                    event,
+                    InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }
+                ) {
+                    this.sync_recruit_input(cx);
+                }
+            });
+        let infrast_mode_subscription = cx.subscribe(
+            &infrast_mode_select,
+            |this, state, event: &SelectEvent<SearchableVec<String>>, cx| {
+                if matches!(event, SelectEvent::Confirm(Some(_))) {
+                    let row = state
+                        .read(cx)
+                        .selected_index(cx)
+                        .map(|path| path.row)
+                        .unwrap_or(0);
+                    let mode = if row == 1 {
+                        InfrastMode::Rotation
+                    } else {
+                        InfrastMode::Default
+                    };
+                    this.set_infrast_mode(mode, cx);
+                }
+            },
+        );
+        let infrast_drone_subscription = cx.subscribe(
+            &infrast_drone_select,
+            |this, state, event: &SelectEvent<SearchableVec<String>>, cx| {
+                if matches!(event, SelectEvent::Confirm(Some(_))) {
+                    let row = state
+                        .read(cx)
+                        .selected_index(cx)
+                        .map(|path| path.row)
+                        .unwrap_or(0);
+                    if let Some(drone) = DroneUse::ALL.get(row) {
+                        this.set_infrast_drone(*drone, cx);
+                    }
+                }
+            },
+        );
 
         let writer = config_path
             .clone()
@@ -355,6 +469,9 @@ impl Shell {
             times_input,
             medicine_input,
             stone_input,
+            recruit_times_input,
+            infrast_mode_select,
+            infrast_drone_select,
             history_open: false,
             detected: None,
             probe: ProbeState::Idle,
@@ -382,6 +499,9 @@ impl Shell {
             _subscriptions: {
                 let mut subscriptions = vec![adb_subscription, address_subscription];
                 subscriptions.extend(fight_subscriptions);
+                subscriptions.push(recruit_subscription);
+                subscriptions.push(infrast_mode_subscription);
+                subscriptions.push(infrast_drone_subscription);
                 subscriptions
             },
         }
@@ -461,6 +581,7 @@ impl Shell {
                 self.config = Some(config);
                 self.config_error = None;
                 self.push_fight_inputs(window, cx);
+                self.push_card_inputs(window, cx);
                 if self.writer.is_none() {
                     self.writer = Some(maa4linux::config::ConfigWriter::spawn(
                         path,
@@ -633,6 +754,128 @@ impl Shell {
         }
     }
 
+    fn set_recruit_confirm(&mut self, checked: bool, cx: &mut Context<Self>) {
+        if self.edit_task(TaskType::Recruit, move |spec| {
+            if let TaskSpec::Recruit(params) = spec {
+                params.confirm_four_star = checked;
+            }
+        }) {
+            cx.notify();
+        }
+    }
+
+    fn sync_recruit_input(&mut self, cx: &mut Context<Self>) {
+        let text = self.recruit_times_input.read(cx).value().to_string();
+        let times = recruit_times_from_text(&text);
+        if self.edit_task(TaskType::Recruit, move |spec| {
+            if let TaskSpec::Recruit(params) = spec {
+                params.times = times;
+            }
+        }) {
+            cx.notify();
+        }
+    }
+
+    fn set_infrast_mode(&mut self, mode: InfrastMode, cx: &mut Context<Self>) {
+        if self.edit_task(TaskType::Infrast, move |spec| {
+            if let TaskSpec::Infrast(params) = spec {
+                params.mode = mode;
+            }
+        }) {
+            cx.notify();
+        }
+    }
+
+    fn set_infrast_drone(&mut self, drones: DroneUse, cx: &mut Context<Self>) {
+        if self.edit_task(TaskType::Infrast, move |spec| {
+            if let TaskSpec::Infrast(params) = spec {
+                params.drones = drones;
+            }
+        }) {
+            cx.notify();
+        }
+    }
+
+    fn move_facility(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if self.edit_task(TaskType::Infrast, move |spec| {
+            if let TaskSpec::Infrast(params) = spec {
+                controller::move_facility(&mut params.facility, from, to);
+            }
+        }) {
+            cx.notify();
+        }
+    }
+
+    fn set_mall_discount(&mut self, checked: bool, cx: &mut Context<Self>) {
+        if self.edit_task(TaskType::Mall, move |spec| {
+            if let TaskSpec::Mall(params) = spec {
+                params.only_buy_discount = checked;
+            }
+        }) {
+            cx.notify();
+        }
+    }
+
+    fn set_mall_visit(&mut self, checked: bool, cx: &mut Context<Self>) {
+        if self.edit_task(TaskType::Mall, move |spec| {
+            if let TaskSpec::Mall(params) = spec {
+                params.visit_friends = checked;
+            }
+        }) {
+            cx.notify();
+        }
+    }
+
+    fn set_award_daily(&mut self, checked: bool, cx: &mut Context<Self>) {
+        if self.edit_task(TaskType::Award, move |spec| {
+            if let TaskSpec::Award(params) = spec {
+                params.award = checked;
+            }
+        }) {
+            cx.notify();
+        }
+    }
+
+    fn set_award_mail(&mut self, checked: bool, cx: &mut Context<Self>) {
+        if self.edit_task(TaskType::Award, move |spec| {
+            if let TaskSpec::Award(params) = spec {
+                params.mail = checked;
+            }
+        }) {
+            cx.notify();
+        }
+    }
+
+    fn recruit_params(&self) -> RecruitParams {
+        let Some(task) = self.config.as_ref().and_then(|config| {
+            config
+                .tasks
+                .iter()
+                .find(|task| task.task_type == TaskType::Recruit.as_str())
+        }) else {
+            return RecruitParams::default();
+        };
+        match TaskSpec::from_params(TaskType::Recruit, &task.params) {
+            TaskSpec::Recruit(params) => params,
+            _ => RecruitParams::default(),
+        }
+    }
+
+    fn infrast_params(&self) -> InfrastParams {
+        let Some(task) = self.config.as_ref().and_then(|config| {
+            config
+                .tasks
+                .iter()
+                .find(|task| task.task_type == TaskType::Infrast.as_str())
+        }) else {
+            return InfrastParams::default();
+        };
+        match TaskSpec::from_params(TaskType::Infrast, &task.params) {
+            TaskSpec::Infrast(params) => params,
+            _ => InfrastParams::default(),
+        }
+    }
+
     fn fight_params(&self) -> FightParams {
         let Some(task) = self.config.as_ref().and_then(|config| {
             config
@@ -672,6 +915,32 @@ impl Shell {
             window,
             cx,
         );
+    }
+
+    fn push_card_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let recruit = self.recruit_params();
+        self.set_input(
+            &self.recruit_times_input,
+            recruit.times.to_string(),
+            window,
+            cx,
+        );
+
+        let infrast = self.infrast_params();
+        let mode_index = match infrast.mode {
+            InfrastMode::Default => 0,
+            InfrastMode::Rotation => 1,
+        };
+        self.infrast_mode_select.update(cx, |state, cx| {
+            state.set_selected_index(Some(IndexPath::new(mode_index)), window, cx);
+        });
+        let drone_index = DroneUse::ALL
+            .iter()
+            .position(|drone| *drone == infrast.drones)
+            .unwrap_or(0);
+        self.infrast_drone_select.update(cx, |state, cx| {
+            state.set_selected_index(Some(IndexPath::new(drone_index)), window, cx);
+        });
     }
 
     fn sync_fight_inputs(&mut self, cx: &mut Context<Self>) {
@@ -2008,7 +2277,7 @@ impl Shell {
         }
 
         if expanded {
-            card = card.child(self.queue_card_body(kind, &spec, theme, cx));
+            card = card.child(self.queue_card_body(&spec, theme, cx));
         }
 
         card.into_any_element()
@@ -2016,7 +2285,6 @@ impl Shell {
 
     fn queue_card_body(
         &self,
-        kind: TaskType,
         spec: &TaskSpec,
         theme: &UiTheme,
         cx: &mut Context<Self>,
@@ -2024,7 +2292,10 @@ impl Shell {
         let body = match spec {
             TaskSpec::StartUp(params) => self.startup_body(params, theme, cx),
             TaskSpec::Fight(params) => self.fight_body(params, theme, cx),
-            _ => self.read_only_body(kind, spec, theme),
+            TaskSpec::Infrast(params) => self.infrast_body(params, theme, cx),
+            TaskSpec::Recruit(params) => self.recruit_body(params, theme, cx),
+            TaskSpec::Mall(params) => self.mall_body(params, theme, cx),
+            TaskSpec::Award(params) => self.award_body(params, theme, cx),
         };
         div()
             .border_t_1()
@@ -2180,18 +2451,188 @@ impl Shell {
             .into_any_element()
     }
 
-    fn read_only_body(&self, kind: TaskType, spec: &TaskSpec, theme: &UiTheme) -> AnyElement {
+    fn recruit_body(
+        &self,
+        params: &RecruitParams,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let locked = self.run.is_locked();
         div()
             .flex()
             .flex_col()
-            .gap_1()
-            .text_xs()
-            .text_color(theme.color(Token::TextSecondary))
-            .child(SharedString::from(self.queue_summary(kind, spec)))
+            .gap_2()
+            .child(field_label(theme, "queue.card.recruit.times"))
             .child(
                 div()
-                    .text_color(theme.color(Token::TextTertiary))
-                    .child(SharedString::from(ui_kit::t!("queue.read_only"))),
+                    .w(px(80.))
+                    .child(Input::new(&self.recruit_times_input).disabled(locked)),
+            )
+            .child(
+                Checkbox::new("queue-recruit-confirm")
+                    .checked(params.confirm_four_star)
+                    .disabled(locked)
+                    .label(SharedString::from(ui_kit::t!(
+                        "queue.card.recruit.confirm_four"
+                    )))
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.set_recruit_confirm(*checked, cx)
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn infrast_body(
+        &self,
+        params: &InfrastParams,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let locked = self.run.is_locked();
+        let panel_bg = theme.color(Token::PanelBg);
+        let primary = theme.color(Token::TextPrimary);
+        let tertiary = theme.color(Token::TextTertiary);
+
+        let mut rows: Vec<AnyElement> = vec![
+            field_label(theme, "queue.card.infrast.mode"),
+            div()
+                .w(px(180.))
+                .child(Select::new(&self.infrast_mode_select).disabled(locked))
+                .into_any_element(),
+            field_label(theme, "queue.card.infrast.facility"),
+            div()
+                .text_xs()
+                .text_color(tertiary)
+                .child(SharedString::from(ui_kit::t!(
+                    "queue.card.infrast.facility.hint"
+                )))
+                .into_any_element(),
+        ];
+
+        for (index, facility) in params.facility.iter().enumerate() {
+            let label = SharedString::from(facility_label(facility));
+            let mut row = div()
+                .id(SharedString::from(format!("queue-facility-{index}")))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(panel_bg)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(tertiary)
+                        .child(SharedString::from("\u{28ff}\u{28ff}")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(primary)
+                        .child(label.clone()),
+                );
+            if !locked {
+                let ghost_label = label;
+                let ghost_bg = theme.color(Token::CardBg);
+                let ghost_text = theme.color(Token::TextPrimary);
+                row = row
+                    .cursor_pointer()
+                    .on_drag(FacilityDrag { index }, move |_, _, _, cx| {
+                        cx.new(|_| DragGhost {
+                            label: ghost_label.clone(),
+                            bg: ghost_bg,
+                            text: ghost_text,
+                        })
+                    })
+                    .on_drop(cx.listener(move |this, from: &FacilityDrag, _, cx| {
+                        this.move_facility(from.index, index, cx)
+                    }));
+            }
+            rows.push(row.into_any_element());
+        }
+
+        rows.push(field_label(theme, "queue.card.infrast.drones"));
+        rows.push(
+            div()
+                .w(px(180.))
+                .child(Select::new(&self.infrast_drone_select).disabled(locked))
+                .into_any_element(),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn mall_body(
+        &self,
+        params: &MallParams,
+        _theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let locked = self.run.is_locked();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                Checkbox::new("queue-mall-discount")
+                    .checked(params.only_buy_discount)
+                    .disabled(locked)
+                    .label(SharedString::from(ui_kit::t!("queue.card.mall.discount")))
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.set_mall_discount(*checked, cx)
+                    })),
+            )
+            .child(
+                Checkbox::new("queue-mall-visit")
+                    .checked(params.visit_friends)
+                    .disabled(locked)
+                    .label(SharedString::from(ui_kit::t!("queue.card.mall.visit")))
+                    .on_change(
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.set_mall_visit(*checked, cx)
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn award_body(
+        &self,
+        params: &AwardParams,
+        _theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let locked = self.run.is_locked();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                Checkbox::new("queue-award-daily")
+                    .checked(params.award)
+                    .disabled(locked)
+                    .label(SharedString::from(ui_kit::t!("queue.card.award.daily")))
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.set_award_daily(*checked, cx)
+                    })),
+            )
+            .child(
+                Checkbox::new("queue-award-mail")
+                    .checked(params.mail)
+                    .disabled(locked)
+                    .label(SharedString::from(ui_kit::t!("queue.card.award.mail")))
+                    .on_change(
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.set_award_mail(*checked, cx)
+                        }),
+                    ),
             )
             .into_any_element()
     }
@@ -2217,8 +2658,8 @@ impl Shell {
             }
             TaskSpec::Infrast(params) => {
                 let mode = match params.mode {
-                    InfrastMode::Default => ui_kit::t!("queue.summary.infrast.default"),
-                    InfrastMode::Rotation => ui_kit::t!("queue.summary.infrast.rotation"),
+                    InfrastMode::Default => ui_kit::t!("queue.summary.infrast.mode.default"),
+                    InfrastMode::Rotation => ui_kit::t!("queue.summary.infrast.mode.rotation"),
                 };
                 ui_kit::t!(
                     "queue.summary.infrast",
@@ -3258,6 +3699,11 @@ fn queue_switch(
         .into_any_element()
 }
 
+#[derive(Clone)]
+struct FacilityDrag {
+    index: usize,
+}
+
 struct DragGhost {
     label: SharedString,
     bg: Hsla,
@@ -3354,6 +3800,24 @@ fn drone_label_key(drones: DroneUse) -> &'static str {
     }
 }
 
+fn facility_label(name: &str) -> String {
+    let key = match name {
+        "Power" => "queue.facility.power",
+        "Office" => "queue.facility.office",
+        "Control" => "queue.facility.control",
+        "Mfg" => "queue.facility.mfg",
+        "Trade" => "queue.facility.trade",
+        "Reception" => "queue.facility.reception",
+        "Recycle" => "queue.facility.recycle",
+        "Dorm" => "queue.facility.dorm",
+        "Processing" => "queue.facility.processing",
+        "Training" => "queue.facility.training",
+        "AssistantChange" => "queue.facility.assistant_change",
+        other => return other.to_owned(),
+    };
+    ui_kit::t!(key)
+}
+
 fn queue_on_off(on: bool) -> String {
     if on {
         ui_kit::t!("queue.on")
@@ -3367,6 +3831,16 @@ fn clamp_number(text: &str, min: i32, max: i32) -> i32 {
         .parse::<i64>()
         .map(|value| value.clamp(min as i64, max as i64) as i32)
         .unwrap_or(min)
+}
+
+/// Parse the recruit-times field: a number is clamped to at least 1, while
+/// blank or non-numeric input becomes 0 so `TaskSpec::validate` blocks the
+/// start and highlights the card.
+fn recruit_times_from_text(text: &str) -> i32 {
+    text.trim()
+        .parse::<i64>()
+        .map(|value| value.clamp(1, 999) as i32)
+        .unwrap_or(0)
 }
 
 fn tab_hover_text(active: bool, text: gpui::Hsla, accent: gpui::Hsla) -> gpui::Hsla {
@@ -3429,5 +3903,16 @@ mod tests {
         let text = Hsla::from(rgb(0x000000));
         let accent = Hsla::from(rgb(0x326CF3));
         assert_eq!(tab_hover_text(false, text, accent), accent);
+    }
+
+    #[test]
+    fn recruit_times_are_clamped_and_malformed_input_is_rejected() {
+        assert_eq!(recruit_times_from_text("4"), 4);
+        assert_eq!(recruit_times_from_text(" 12 "), 12);
+        assert_eq!(recruit_times_from_text("0"), 1);
+        assert_eq!(recruit_times_from_text("-3"), 1);
+        assert_eq!(recruit_times_from_text("1000"), 999);
+        assert_eq!(recruit_times_from_text(""), 0);
+        assert_eq!(recruit_times_from_text("abc"), 0);
     }
 }
