@@ -26,7 +26,8 @@ use ui_kit::widgets::{
 };
 use ui_kit::{MONO_FONT_FAMILY, Token, UI_FONT_FAMILY, UiTheme};
 
-use crate::controller::{self, LogLevel, RuntimeGate};
+use crate::controller::{self, CloseAction, LogLevel, RuntimeGate};
+use crate::instance;
 use crate::window::Decorations;
 
 const TITLEBAR_HEIGHT: f32 = 32.0;
@@ -44,7 +45,13 @@ pub struct Startup {
 }
 
 /// Open the one and only application window.
-pub fn open(cx: &mut App, decorations: Decorations, startup: Startup) {
+pub fn open(
+    cx: &mut App,
+    decorations: Decorations,
+    startup: Startup,
+    instance: Option<instance::Guard>,
+    activations: Option<crossbeam_channel::Receiver<()>>,
+) {
     let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
     let title = ui_kit::t!("app.title");
 
@@ -62,8 +69,12 @@ pub fn open(cx: &mut App, decorations: Decorations, startup: Startup) {
             ..Default::default()
         },
         move |window, cx| {
-            let shell = cx.new(|cx| Shell::new(window, cx, decorations, startup));
-            shell.update(cx, |this, cx| this.start_runtime_check(cx));
+            let shell =
+                cx.new(|cx| Shell::new(window, cx, decorations, startup, instance, activations));
+            shell.update(cx, |this, cx| {
+                this.start_runtime_check(cx);
+                this.spawn_activation_pump(window, cx);
+            });
             cx.new(|cx| Root::new(shell, window, cx))
         },
     )
@@ -186,6 +197,14 @@ struct Shell {
     autostart_error: Option<String>,
 
     copied_command: bool,
+    /// The single-instance guard: dropping it removes the socket and pid file.
+    instance: Option<instance::Guard>,
+    /// Activation requests from later launches, polled by the GPUI task.
+    activations: Option<crossbeam_channel::Receiver<()>>,
+    /// The close-confirmation dialog is on screen.
+    close_dialog_open: bool,
+    /// The user confirmed; a background task waits for the stop to finish.
+    close_pending: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -195,6 +214,8 @@ impl Shell {
         cx: &mut Context<Self>,
         decorations: Decorations,
         startup: Startup,
+        instance: Option<instance::Guard>,
+        activations: Option<crossbeam_channel::Receiver<()>>,
     ) -> Self {
         let Startup {
             env,
@@ -354,6 +375,10 @@ impl Shell {
             autostart_enabled,
             autostart_error: None,
             copied_command: false,
+            instance,
+            activations,
+            close_dialog_open: false,
+            close_pending: false,
             _subscriptions: {
                 let mut subscriptions = vec![adb_subscription, address_subscription];
                 subscriptions.extend(fight_subscriptions);
@@ -1239,7 +1264,101 @@ impl Shell {
         }
     }
 
+    /// Poll activation requests from later launches and bring this window
+    /// forward. Wayland compositors may refuse the focus request; activation
+    /// is best effort and only logged.
+    fn spawn_activation_pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(activations) = self.activations.take() else {
+            return;
+        };
+        cx.spawn_in(&*window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROBE_POLL).await;
+                if activations.try_recv().is_err() {
+                    continue;
+                }
+                while activations.try_recv().is_ok() {}
+                eprintln!("info: instance: activating the running window");
+                let activated = this.update_in(cx, |_this, window, _cx| {
+                    window.activate_window();
+                });
+                if activated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_pending || self.close_dialog_open {
+            return;
+        }
+        if controller::close_action(self.run.state()) == CloseAction::Confirm {
+            self.open_close_dialog(window, cx);
+            return;
+        }
+        self.exit_now(window, cx);
+    }
+
+    /// Ask before a run is stopped and the window goes away.
+    fn open_close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_dialog_open = true;
+        let shell = cx.entity();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let confirm = shell.clone();
+            let cancel = shell.clone();
+            dialog
+                .confirm()
+                .title(ui_kit::t!("app.close.title"))
+                .description(ui_kit::t!("app.close.body"))
+                .ok_text(ui_kit::t!("app.close.confirm"))
+                .cancel_text(ui_kit::t!("app.close.cancel"))
+                .on_ok(move |_, window, cx| {
+                    confirm.update(cx, |this, cx| this.begin_closing(window, cx));
+                    true
+                })
+                .on_cancel(move |_, _, cx| {
+                    // Cancelling leaves the run untouched.
+                    cancel.update(cx, |this, _| this.close_dialog_open = false);
+                    true
+                })
+        });
+    }
+
+    /// Stop the run, wait for `AsstStop` within the usual 30-second budget,
+    /// then shut the session down and close the window.
+    fn begin_closing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_pending {
+            return;
+        }
+        self.close_dialog_open = false;
+        self.close_pending = true;
+        self.stop_run(cx);
+        let deadline = Instant::now() + controller::STOP_TIMEOUT;
+        cx.spawn_in(&*window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROBE_POLL).await;
+                let done = match this.update(cx, |this, _cx| {
+                    // `Idle` covers a completed stop, a rejected connection or
+                    // an actor that already ended; the deadline covers a stop
+                    // the core never acknowledged.
+                    !this.run.state().is_active() || Instant::now() >= deadline
+                }) {
+                    Ok(done) => done,
+                    Err(_) => return,
+                };
+                if done {
+                    let _ = this.update_in(cx, |this, window, cx| this.exit_now(window, cx));
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn exit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_probe();
         self.session_generation += 1;
         if let Some(mut session) = self.session.take() {
@@ -1250,6 +1369,8 @@ impl Shell {
         {
             eprintln!("warn: {error}");
         }
+        // Drop the guard so the socket and pid file disappear with the window.
+        self.instance = None;
         window.remove_window();
         cx.notify();
     }

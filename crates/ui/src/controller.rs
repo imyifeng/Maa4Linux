@@ -105,6 +105,25 @@ impl RunState {
     }
 }
 
+/// What closing the window should do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Tear the session down and quit right away.
+    Close,
+    /// Ask before stopping the run.
+    Confirm,
+}
+
+/// A close is immediate when nothing runs; while a run owns the session the
+/// user must confirm the stop-and-exit.
+pub fn close_action(state: RunState) -> CloseAction {
+    if state.is_active() {
+        CloseAction::Confirm
+    } else {
+        CloseAction::Close
+    }
+}
+
 /// A visible reason for leaving or refusing a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunNotice {
@@ -772,6 +791,14 @@ mod tests {
             Some("1280×720")
         );
         assert_eq!(resolution_text(None), None);
+    }
+
+    #[test]
+    fn closing_is_immediate_only_when_the_run_is_idle() {
+        assert_eq!(close_action(RunState::Idle), CloseAction::Close);
+        assert_eq!(close_action(RunState::Connecting), CloseAction::Confirm);
+        assert_eq!(close_action(RunState::Running), CloseAction::Confirm);
+        assert_eq!(close_action(RunState::Stopping), CloseAction::Confirm);
     }
 
     #[test]

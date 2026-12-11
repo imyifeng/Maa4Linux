@@ -9,7 +9,7 @@ pub use gpui_component::{
     Disableable, Root, WindowExt,
     button::Button,
     checkbox::Checkbox,
-    dialog::Dialog,
+    dialog::{AlertDialog, Dialog},
     input::{Input, InputEvent, InputState},
     notification::Notification,
     select::{SearchableVec, Select, SelectState},
