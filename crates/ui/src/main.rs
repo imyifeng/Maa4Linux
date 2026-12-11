@@ -1,14 +1,16 @@
 //! `maa4linux-gui`: the GPUI desktop client shell.
 
+mod controller;
 mod shell;
 mod window;
 
+use maa4linux::config::{Config, ThemeMode};
+use maa4linux::paths::Env;
 use ui_kit::Mode;
 
 // The UI crate starts using these libraries in #18/#19; keeping the dependency
 // edges declared now documents the intended layering.
 use maa as _;
-use maa4linux as _;
 
 fn main() {
     let decorations = window::Decorations::from_env();
@@ -19,8 +21,28 @@ fn main() {
     }
     ui_kit::i18n::set_warn_hook(|message| eprintln!("warn: {message}"));
 
+    let env = Env::from_process();
+    let config_path = env.config_path().ok();
+    let config = match &config_path {
+        Some(path) => Config::load(path).map_err(|error| error.to_string()),
+        None => Err("cannot resolve the config path".to_owned()),
+    };
+    let mode = config
+        .as_ref()
+        .map(|config| match config.ui.theme {
+            ThemeMode::Light => Mode::Light,
+            ThemeMode::Dark => Mode::Dark,
+        })
+        .unwrap_or(Mode::Light);
+
+    let startup = shell::Startup {
+        env,
+        config_path,
+        config,
+    };
+
     gpui_platform::application().run(move |cx| {
-        ui_kit::install(cx, Mode::Light);
-        shell::open(cx, decorations);
+        ui_kit::install(cx, mode);
+        shell::open(cx, decorations, startup);
     });
 }

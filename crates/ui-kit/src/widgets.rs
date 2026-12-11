@@ -10,7 +10,7 @@ pub use gpui_component::{
     button::Button,
     checkbox::Checkbox,
     dialog::Dialog,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     notification::Notification,
     select::{SearchableVec, Select, SelectState},
 };
