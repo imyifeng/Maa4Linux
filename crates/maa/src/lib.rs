@@ -20,7 +20,10 @@ pub use session::{
     CaptureError, ConnectFailure, ConnectRequest, ConnectState, CoreApi, CoreConfig, CoreFactory,
     DeviceInfo, RealCoreFactory, RunOutcome, RunStarted, Session, SessionEvent, TaskError,
 };
-pub use task::{FightParams, StartUpParams, TaskSpec, TaskSpecError, TaskType};
+pub use task::{
+    AwardParams, CLIENT_TYPES, DEFAULT_FACILITY_ORDER, DroneUse, FightParams, InfrastMode,
+    InfrastParams, MallParams, RecruitParams, StartUpParams, TaskSpec, TaskSpecError, TaskType,
+};
 
 /// Name of the MaaCore shared library on Linux.
 pub const CORE_LIB_NAME: &str = "libMaaCore.so";

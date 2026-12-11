@@ -17,19 +17,61 @@ use std::fmt;
 
 use serde_json::{Map, Value, json};
 
-/// Task types this client exposes in M0.
+/// Client types MaaCore's `client_type` accepts, in display order.
+pub const CLIENT_TYPES: [&str; 6] = [
+    "Official", "Bilibili", "txwy", "YoStarEN", "YoStarJP", "YoStarKR",
+];
+
+/// Default order in which an `Infrast` task visits facilities.
+pub const DEFAULT_FACILITY_ORDER: [&str; 11] = [
+    "Power",
+    "Office",
+    "Control",
+    "Mfg",
+    "Trade",
+    "Reception",
+    "Recycle",
+    "Dorm",
+    "Processing",
+    "Training",
+    "AssistantChange",
+];
+
+/// Task types the one-key queue can hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaskType {
     StartUp,
     Fight,
+    Infrast,
+    Recruit,
+    Mall,
+    Award,
 }
 
 impl TaskType {
+    /// Every task card, in menu order.
+    pub const ALL: [TaskType; 6] = [
+        TaskType::StartUp,
+        TaskType::Fight,
+        TaskType::Infrast,
+        TaskType::Recruit,
+        TaskType::Mall,
+        TaskType::Award,
+    ];
+
+    /// Order a fresh config starts with: launch, fight, base, recruit, shop,
+    /// awards.
+    pub const DEFAULT_QUEUE: [TaskType; 6] = Self::ALL;
+
     /// Exact string MaaCore expects in `AsstAppendTask`.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::StartUp => "StartUp",
             Self::Fight => "Fight",
+            Self::Infrast => "Infrast",
+            Self::Recruit => "Recruit",
+            Self::Mall => "Mall",
+            Self::Award => "Award",
         }
     }
 
@@ -37,6 +79,10 @@ impl TaskType {
         match name {
             "StartUp" => Some(Self::StartUp),
             "Fight" => Some(Self::Fight),
+            "Infrast" => Some(Self::Infrast),
+            "Recruit" => Some(Self::Recruit),
+            "Mall" => Some(Self::Mall),
+            "Award" => Some(Self::Award),
             _ => None,
         }
     }
@@ -96,13 +142,65 @@ impl FightParams {
         }
     }
 
-    fn validate(&self) -> Result<(), TaskSpecError> {
-        if self.stage.trim().is_empty() {
-            return Err(TaskSpecError::invalid(
-                TaskType::Fight,
-                "stage 不能为空（例如 stage=\"1-7\"）",
-            ));
+    /// The one-key queue default: current stage, unlimited, auto series.
+    pub fn default_for_queue() -> Self {
+        Self {
+            series: Some(0),
+            ..Self::default()
         }
+    }
+
+    fn from_json(value: &Value) -> Self {
+        let mut params = Self::default();
+        let Some(object) = value.as_object() else {
+            return params;
+        };
+        if let Some(stage) = object.get("stage").and_then(Value::as_str) {
+            params.stage = stage.to_owned();
+        }
+        if let Some(times) = object
+            .get("times")
+            .and_then(Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|value| *value > 0)
+        {
+            params.times = Some(times);
+        }
+        if let Some(medicine) = object
+            .get("medicine")
+            .and_then(Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|value| *value >= 0)
+        {
+            params.medicine = medicine;
+        }
+        if let Some(stone) = object
+            .get("stone")
+            .and_then(Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|value| *value >= 0)
+        {
+            params.stone = stone;
+        }
+        if let Some(series) = object
+            .get("series")
+            .and_then(Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|value| (-1..=10).contains(value))
+        {
+            params.series = Some(series);
+        }
+        if let Some(client_type) = object
+            .get("client_type")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+        {
+            params.client_type = Some(client_type.to_owned());
+        }
+        params
+    }
+
+    fn validate(&self) -> Result<(), TaskSpecError> {
         if let Some(times) = self.times
             && times <= 0
         {
@@ -119,12 +217,6 @@ impl FightParams {
         }
         if self.stone < 0 {
             return Err(TaskSpecError::invalid(TaskType::Fight, "stone 不能为负数"));
-        }
-        if self.medicine > 0 && self.stone > 0 {
-            return Err(TaskSpecError::invalid(
-                TaskType::Fight,
-                "不能同时使用理智药（medicine）和源石（stone）：二者会争抢同一份理智",
-            ));
         }
         if let Some(series) = self.series
             && !(-1..=10).contains(&series)
@@ -167,6 +259,27 @@ impl FightParams {
 }
 
 impl StartUpParams {
+    fn from_json(value: &Value) -> Self {
+        let mut params = Self::default();
+        let Some(object) = value.as_object() else {
+            return params;
+        };
+        if let Some(client_type) = object
+            .get("client_type")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+        {
+            params.client_type = client_type.to_owned();
+        }
+        if let Some(account_name) = object.get("account_name").and_then(Value::as_str) {
+            params.account_name = Some(account_name.to_owned());
+        }
+        if let Some(enabled) = object.get("start_game_enabled").and_then(Value::as_bool) {
+            params.start_game_enabled = enabled;
+        }
+        params
+    }
+
     fn validate(&self) -> Result<(), TaskSpecError> {
         if self.client_type.trim().is_empty() {
             return Err(TaskSpecError::invalid(
@@ -209,11 +322,383 @@ impl StartUpParams {
     }
 }
 
+const STARTUP_KEYS: &[&str] = &["client_type", "account_name", "start_game_enabled"];
+const FIGHT_KEYS: &[&str] = &[
+    "stage",
+    "times",
+    "medicine",
+    "stone",
+    "series",
+    "client_type",
+];
+const INFRAST_KEYS: &[&str] = &[
+    "facility",
+    "drones",
+    "mode",
+    "threshold",
+    "replenish",
+    "dorm_notstationed_enabled",
+    "dorm_trust_enabled",
+    "reception_message_board",
+    "reception_clue_exchange",
+    "reception_clue_communication",
+    "continue_training",
+];
+const RECRUIT_KEYS: &[&str] = &[
+    "refresh",
+    "force_refresh",
+    "select",
+    "confirm",
+    "times",
+    "set_time",
+    "expedite",
+    "preserve_tags",
+    "recruitment_time",
+];
+const MALL_KEYS: &[&str] = &[
+    "shopping",
+    "buy_first",
+    "blacklist",
+    "only_buy_discount",
+    "visit_friends",
+    "reserve_max_credit",
+    "force_shopping_if_credit_full",
+    "credit_fight",
+];
+const AWARD_KEYS: &[&str] = &[
+    "award",
+    "mail",
+    "recruit",
+    "orundum",
+    "mining",
+    "specialaccess",
+];
+
+/// How an `Infrast` task rotates shifts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InfrastMode {
+    /// MaaCore's normal shift change (`mode: 0`).
+    #[default]
+    Default,
+    /// In-game rotation with operator rest (`mode: 20000`).
+    Rotation,
+}
+
+impl InfrastMode {
+    pub const fn code(self) -> i32 {
+        match self {
+            Self::Default => 0,
+            Self::Rotation => 20_000,
+        }
+    }
+
+    pub fn parse(code: i64) -> Option<Self> {
+        match code {
+            0 => Some(Self::Default),
+            20_000 => Some(Self::Rotation),
+            _ => None,
+        }
+    }
+}
+
+/// What an `Infrast` task spends drones on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DroneUse {
+    #[default]
+    Money,
+    NotUse,
+    SyntheticJade,
+    CombatRecord,
+    PureGold,
+    OriginStone,
+    Chip,
+}
+
+impl DroneUse {
+    pub const ALL: [DroneUse; 7] = [
+        DroneUse::Money,
+        DroneUse::NotUse,
+        DroneUse::SyntheticJade,
+        DroneUse::CombatRecord,
+        DroneUse::PureGold,
+        DroneUse::OriginStone,
+        DroneUse::Chip,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Money => "Money",
+            Self::NotUse => "_NotUse",
+            Self::SyntheticJade => "SyntheticJade",
+            Self::CombatRecord => "CombatRecord",
+            Self::PureGold => "PureGold",
+            Self::OriginStone => "OriginStone",
+            Self::Chip => "Chip",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "Money" => Some(Self::Money),
+            "_NotUse" => Some(Self::NotUse),
+            "SyntheticJade" => Some(Self::SyntheticJade),
+            "CombatRecord" => Some(Self::CombatRecord),
+            "PureGold" => Some(Self::PureGold),
+            "OriginStone" => Some(Self::OriginStone),
+            "Chip" => Some(Self::Chip),
+            _ => None,
+        }
+    }
+}
+
+/// `Infrast` parameters M1 exposes: rotation mode, facility order, drones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfrastParams {
+    pub mode: InfrastMode,
+    pub facility: Vec<String>,
+    pub drones: DroneUse,
+}
+
+impl Default for InfrastParams {
+    fn default() -> Self {
+        Self {
+            mode: InfrastMode::Default,
+            facility: DEFAULT_FACILITY_ORDER
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+            drones: DroneUse::Money,
+        }
+    }
+}
+
+impl InfrastParams {
+    fn from_json(value: &Value) -> Self {
+        let mut params = Self::default();
+        let Some(object) = value.as_object() else {
+            return params;
+        };
+        if let Some(mode) = object
+            .get("mode")
+            .and_then(Value::as_i64)
+            .and_then(InfrastMode::parse)
+        {
+            params.mode = mode;
+        }
+        if let Some(facility) = object.get("facility").and_then(Value::as_array) {
+            let names: Vec<String> = facility
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            if !names.is_empty() {
+                params.facility = names;
+            }
+        }
+        if let Some(drones) = object
+            .get("drones")
+            .and_then(Value::as_str)
+            .and_then(DroneUse::parse)
+        {
+            params.drones = drones;
+        }
+        params
+    }
+
+    fn validate(&self) -> Result<(), TaskSpecError> {
+        if self.facility.is_empty() {
+            return Err(TaskSpecError::invalid(
+                TaskType::Infrast,
+                "facility 不能为空",
+            ));
+        }
+        Ok(())
+    }
+
+    fn params_json(&self) -> Value {
+        json!({
+            "facility": self.facility,
+            "drones": self.drones.as_str(),
+            "mode": self.mode.code(),
+            "threshold": 0.3,
+            "replenish": true,
+            "dorm_notstationed_enabled": true,
+            "dorm_trust_enabled": true,
+            "reception_message_board": true,
+            "reception_clue_exchange": true,
+            "reception_clue_communication": true,
+            "continue_training": false,
+        })
+    }
+}
+
+/// `Recruit` parameters M1 exposes: how many recruits, confirm 4★+.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecruitParams {
+    pub times: i32,
+    /// Checked: confirm `[4, 5, 6]`; unchecked: also confirm 3★.
+    pub confirm_four_star: bool,
+}
+
+impl Default for RecruitParams {
+    fn default() -> Self {
+        Self {
+            times: 4,
+            confirm_four_star: true,
+        }
+    }
+}
+
+impl RecruitParams {
+    fn from_json(value: &Value) -> Self {
+        let mut params = Self::default();
+        let Some(object) = value.as_object() else {
+            return params;
+        };
+        if let Some(times) = object
+            .get("times")
+            .and_then(Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|value| *value >= 0)
+        {
+            params.times = times;
+        }
+        if let Some(confirm) = object.get("confirm").and_then(Value::as_array) {
+            let stars: Vec<i64> = confirm.iter().filter_map(Value::as_i64).collect();
+            if !stars.is_empty() {
+                params.confirm_four_star = stars.iter().all(|star| *star >= 4);
+            }
+        }
+        params
+    }
+
+    fn validate(&self) -> Result<(), TaskSpecError> {
+        if self.times < 0 {
+            return Err(TaskSpecError::invalid(
+                TaskType::Recruit,
+                "times 不能为负数",
+            ));
+        }
+        Ok(())
+    }
+
+    fn params_json(&self) -> Value {
+        let confirm = if self.confirm_four_star {
+            vec![4, 5, 6]
+        } else {
+            vec![3, 4, 5, 6]
+        };
+        json!({
+            "refresh": true,
+            "force_refresh": true,
+            "select": [4, 5, 6],
+            "confirm": confirm,
+            "times": self.times,
+            "set_time": true,
+            "expedite": false,
+            "preserve_tags": [],
+            "recruitment_time": {"3": 540, "4": 540, "5": 540, "6": 540},
+        })
+    }
+}
+
+/// `Mall` parameters M1 exposes: only discounted goods, visit friends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MallParams {
+    pub only_buy_discount: bool,
+    pub visit_friends: bool,
+}
+
+impl Default for MallParams {
+    fn default() -> Self {
+        Self {
+            only_buy_discount: false,
+            visit_friends: true,
+        }
+    }
+}
+
+impl MallParams {
+    fn from_json(value: &Value) -> Self {
+        let mut params = Self::default();
+        let Some(object) = value.as_object() else {
+            return params;
+        };
+        if let Some(only) = object.get("only_buy_discount").and_then(Value::as_bool) {
+            params.only_buy_discount = only;
+        }
+        if let Some(visit) = object.get("visit_friends").and_then(Value::as_bool) {
+            params.visit_friends = visit;
+        }
+        params
+    }
+
+    fn params_json(&self) -> Value {
+        json!({
+            "shopping": true,
+            "buy_first": ["招聘许可"],
+            "blacklist": ["碳", "家具", "加急许可"],
+            "only_buy_discount": self.only_buy_discount,
+            "visit_friends": self.visit_friends,
+            "reserve_max_credit": false,
+            "force_shopping_if_credit_full": false,
+            "credit_fight": false,
+        })
+    }
+}
+
+/// `Award` parameters M1 exposes: daily/weekly tasks, mail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AwardParams {
+    pub award: bool,
+    pub mail: bool,
+}
+
+impl Default for AwardParams {
+    fn default() -> Self {
+        Self {
+            award: true,
+            mail: false,
+        }
+    }
+}
+
+impl AwardParams {
+    fn from_json(value: &Value) -> Self {
+        let mut params = Self::default();
+        let Some(object) = value.as_object() else {
+            return params;
+        };
+        if let Some(award) = object.get("award").and_then(Value::as_bool) {
+            params.award = award;
+        }
+        if let Some(mail) = object.get("mail").and_then(Value::as_bool) {
+            params.mail = mail;
+        }
+        params
+    }
+
+    fn params_json(&self) -> Value {
+        json!({
+            "award": self.award,
+            "mail": self.mail,
+            "recruit": false,
+            "orundum": false,
+            "mining": false,
+            "specialaccess": false,
+        })
+    }
+}
+
 /// One appendable task, already typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskSpec {
     StartUp(StartUpParams),
     Fight(FightParams),
+    Infrast(InfrastParams),
+    Recruit(RecruitParams),
+    Mall(MallParams),
+    Award(AwardParams),
 }
 
 impl TaskSpec {
@@ -221,6 +706,63 @@ impl TaskSpec {
         match self {
             Self::StartUp(_) => TaskType::StartUp,
             Self::Fight(_) => TaskType::Fight,
+            Self::Infrast(_) => TaskType::Infrast,
+            Self::Recruit(_) => TaskType::Recruit,
+            Self::Mall(_) => TaskType::Mall,
+            Self::Award(_) => TaskType::Award,
+        }
+    }
+
+    /// The fixed defaults a fresh queue card starts with.
+    pub fn default_for(task: TaskType) -> Self {
+        match task {
+            TaskType::StartUp => Self::StartUp(StartUpParams::default()),
+            TaskType::Fight => Self::Fight(FightParams::default_for_queue()),
+            TaskType::Infrast => Self::Infrast(InfrastParams::default()),
+            TaskType::Recruit => Self::Recruit(RecruitParams::default()),
+            TaskType::Mall => Self::Mall(MallParams::default()),
+            TaskType::Award => Self::Award(AwardParams::default()),
+        }
+    }
+
+    /// Read a task from stored JSON parameters.
+    ///
+    /// Missing or mistyped fields fall back to the task's defaults, so an
+    /// older or hand-edited config never prevents the queue from loading.
+    /// Unknown keys are preserved by [`TaskSpec::merge_params`].
+    pub fn from_params(task: TaskType, params: &Value) -> Self {
+        match task {
+            TaskType::StartUp => Self::StartUp(StartUpParams::from_json(params)),
+            TaskType::Fight => Self::Fight(FightParams::from_json(params)),
+            TaskType::Infrast => Self::Infrast(InfrastParams::from_json(params)),
+            TaskType::Recruit => Self::Recruit(RecruitParams::from_json(params)),
+            TaskType::Mall => Self::Mall(MallParams::from_json(params)),
+            TaskType::Award => Self::Award(AwardParams::from_json(params)),
+        }
+    }
+
+    /// Fold this task's fields into an existing `params` object, keeping keys
+    /// this client does not manage (forward compatibility).
+    pub fn merge_params(&self, existing: &Value) -> Value {
+        let mut object = existing.as_object().cloned().unwrap_or_default();
+        for key in self.managed_keys() {
+            object.remove(*key);
+        }
+        if let Value::Object(typed) = self.params_json() {
+            object.extend(typed);
+        }
+        Value::Object(object)
+    }
+
+    /// Keys serialized by this task type, i.e. the ones an edit owns.
+    fn managed_keys(&self) -> &'static [&'static str] {
+        match self {
+            Self::StartUp(_) => STARTUP_KEYS,
+            Self::Fight(_) => FIGHT_KEYS,
+            Self::Infrast(_) => INFRAST_KEYS,
+            Self::Recruit(_) => RECRUIT_KEYS,
+            Self::Mall(_) => MALL_KEYS,
+            Self::Award(_) => AWARD_KEYS,
         }
     }
 
@@ -229,6 +771,9 @@ impl TaskSpec {
         match self {
             Self::StartUp(params) => params.validate(),
             Self::Fight(params) => params.validate(),
+            Self::Infrast(params) => params.validate(),
+            Self::Recruit(params) => params.validate(),
+            Self::Mall(_) | Self::Award(_) => Ok(()),
         }
     }
 
@@ -237,6 +782,10 @@ impl TaskSpec {
         match self {
             Self::StartUp(params) => params.params_json(),
             Self::Fight(params) => params.params_json(),
+            Self::Infrast(params) => params.params_json(),
+            Self::Recruit(params) => params.params_json(),
+            Self::Mall(params) => params.params_json(),
+            Self::Award(params) => params.params_json(),
         }
     }
 
@@ -272,6 +821,7 @@ impl TaskSpec {
         let spec = match task_type {
             TaskType::StartUp => StartUpParams::from_fields(&fields).map(Self::StartUp),
             TaskType::Fight => FightParams::from_fields(&fields).map(Self::Fight),
+            other => return Err(TaskSpecError::UnsupportedTaskType { task: other }),
         }?;
         spec.validate()?;
         Ok(spec)
@@ -333,6 +883,12 @@ impl FightParams {
                 }
             }
         }
+        if params.stage.trim().is_empty() {
+            return Err(TaskSpecError::invalid(
+                TaskType::Fight,
+                "stage 不能为空（例如 stage=\"1-7\"）；GUI 中的空关卡表示当前/上次",
+            ));
+        }
         Ok(params)
     }
 }
@@ -345,6 +901,9 @@ pub enum TaskSpecError {
 
     #[error("unknown task type `{name}`; supported: StartUp, Fight")]
     UnknownTaskType { name: String },
+
+    #[error("task type {task} cannot be expressed with --task; configure it in the GUI")]
+    UnsupportedTaskType { task: TaskType },
 
     #[error("invalid task spec: {reason}")]
     Syntax { reason: String },
@@ -704,7 +1263,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_stage_is_rejected_locally() {
+    fn an_empty_stage_is_rejected_by_the_cli_syntax() {
         let error = TaskSpec::parse(r#"Fight{stage="",times=6}"#).expect_err("must fail");
         assert!(matches!(
             error,
@@ -728,18 +1287,20 @@ mod tests {
     }
 
     #[test]
-    fn stone_and_medicine_conflict_is_rejected_locally() {
-        let error =
-            TaskSpec::parse(r#"Fight{stage="1-7",medicine=1,stone=1}"#).expect_err("must fail");
-        assert!(matches!(
-            error,
-            TaskSpecError::Invalid {
-                task: TaskType::Fight,
-                ..
-            }
-        ));
-        assert!(error.to_string().contains("medicine"), "{error}");
-        assert!(error.to_string().contains("stone"), "{error}");
+    fn medicine_and_stone_can_be_used_together_in_the_queue() {
+        let spec = TaskSpec::Fight(FightParams {
+            stage: String::new(),
+            times: Some(1),
+            medicine: 1,
+            stone: 1,
+            series: Some(0),
+            client_type: None,
+        });
+        assert_eq!(spec.validate(), Ok(()));
+        assert_eq!(
+            spec.params_json(),
+            json!({"stage": "", "times": 1, "medicine": 1, "stone": 1, "series": 0})
+        );
     }
 
     #[test]
@@ -756,8 +1317,14 @@ mod tests {
     #[test]
     fn unknown_types_fields_and_values_are_rejected() {
         assert!(matches!(
-            TaskSpec::parse("Recruit"),
+            TaskSpec::parse("Roguelike"),
             Err(TaskSpecError::UnknownTaskType { .. })
+        ));
+        assert!(matches!(
+            TaskSpec::parse("Recruit"),
+            Err(TaskSpecError::UnsupportedTaskType {
+                task: TaskType::Recruit
+            })
         ));
         assert!(matches!(
             TaskSpec::parse(r#"Fight{bogus=1}"#),
@@ -783,10 +1350,141 @@ mod tests {
     }
 
     #[test]
+    fn the_default_queue_is_the_six_cards_in_order() {
+        assert_eq!(
+            TaskType::DEFAULT_QUEUE.map(TaskType::as_str),
+            ["StartUp", "Fight", "Infrast", "Recruit", "Mall", "Award"]
+        );
+
+        for task in TaskType::ALL {
+            let spec = TaskSpec::default_for(task);
+            assert_eq!(spec.task_type(), task);
+            assert_eq!(spec.validate(), Ok(()), "{task}");
+            assert!(spec.params_json().is_object(), "{task}");
+        }
+    }
+
+    #[test]
+    fn recruit_defaults_match_the_core_contract() {
+        let spec = TaskSpec::default_for(TaskType::Recruit);
+        assert_eq!(
+            spec.params_json(),
+            json!({
+                "refresh": true,
+                "force_refresh": true,
+                "select": [4, 5, 6],
+                "confirm": [4, 5, 6],
+                "times": 4,
+                "set_time": true,
+                "expedite": false,
+                "preserve_tags": [],
+                "recruitment_time": {"3": 540, "4": 540, "5": 540, "6": 540},
+            })
+        );
+
+        let relaxed = TaskSpec::Recruit(RecruitParams {
+            confirm_four_star: false,
+            ..RecruitParams::default()
+        });
+        assert_eq!(relaxed.params_json()["confirm"], json!([3, 4, 5, 6]));
+    }
+
+    #[test]
+    fn infrast_defaults_match_the_core_contract() {
+        let spec = TaskSpec::default_for(TaskType::Infrast);
+        let params = spec.params_json();
+        assert_eq!(params["mode"], json!(0));
+        assert_eq!(params["drones"], json!("Money"));
+        assert_eq!(params["facility"], json!(DEFAULT_FACILITY_ORDER));
+        assert_eq!(params["threshold"], json!(0.3));
+        assert_eq!(params["replenish"], json!(true));
+        assert_eq!(params["dorm_notstationed_enabled"], json!(true));
+        assert_eq!(params["dorm_trust_enabled"], json!(true));
+        assert_eq!(params["reception_message_board"], json!(true));
+        assert_eq!(params["reception_clue_exchange"], json!(true));
+        assert_eq!(params["continue_training"], json!(false));
+
+        let rotation = TaskSpec::Infrast(InfrastParams {
+            mode: InfrastMode::Rotation,
+            drones: DroneUse::PureGold,
+            ..InfrastParams::default()
+        });
+        let params = rotation.params_json();
+        assert_eq!(params["mode"], json!(20_000));
+        assert_eq!(params["drones"], json!("PureGold"));
+    }
+
+    #[test]
+    fn mall_and_award_defaults_match_the_core_contract() {
+        assert_eq!(
+            TaskSpec::default_for(TaskType::Mall).params_json(),
+            json!({
+                "shopping": true,
+                "buy_first": ["招聘许可"],
+                "blacklist": ["碳", "家具", "加急许可"],
+                "only_buy_discount": false,
+                "visit_friends": true,
+                "reserve_max_credit": false,
+                "force_shopping_if_credit_full": false,
+                "credit_fight": false,
+            })
+        );
+        assert_eq!(
+            TaskSpec::default_for(TaskType::Award).params_json(),
+            json!({
+                "award": true,
+                "mail": false,
+                "recruit": false,
+                "orundum": false,
+                "mining": false,
+                "specialaccess": false,
+            })
+        );
+    }
+
+    #[test]
+    fn stored_params_load_into_typed_fields_and_ignore_unknown_keys() {
+        let spec = TaskSpec::from_params(
+            TaskType::Fight,
+            &json!({"stage": "CE-6", "times": 3, "series": -1, "bogus": true}),
+        );
+        assert_eq!(
+            spec.params_json(),
+            json!({"stage": "CE-6", "times": 3, "series": -1})
+        );
+
+        let recruit = TaskSpec::from_params(TaskType::Recruit, &json!({"times": 2}));
+        let TaskSpec::Recruit(params) = recruit else {
+            panic!("expected Recruit");
+        };
+        assert_eq!(params.times, 2);
+        assert!(params.confirm_four_star);
+
+        let fallback = TaskSpec::from_params(TaskType::Mall, &json!({"visit_friends": "yes"}));
+        assert_eq!(
+            fallback.params_json(),
+            TaskSpec::default_for(TaskType::Mall).params_json()
+        );
+    }
+
+    #[test]
+    fn merging_params_keeps_keys_this_client_does_not_manage() {
+        let spec = TaskSpec::from_params(TaskType::Mall, &json!({"visit_friends": false}));
+        let merged = spec.merge_params(&json!({
+            "visit_friends": true,
+            "shopping": false,
+            "future_key": 7,
+        }));
+        assert_eq!(merged["visit_friends"], json!(false));
+        assert_eq!(merged["shopping"], json!(true));
+        assert_eq!(merged["future_key"], json!(7));
+    }
+
+    #[test]
     fn programmatic_params_are_validated_before_reaching_the_core() {
         let invalid = TaskSpec::Fight(FightParams {
-            stage: String::new(),
-            times: Some(6),
+            stage: "1-7".to_owned(),
+            times: Some(0),
             ..FightParams::default()
         });
         assert!(invalid.validate().is_err());

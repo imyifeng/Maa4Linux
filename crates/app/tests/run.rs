@@ -48,10 +48,6 @@ fn invalid_task_parameters_exit_2_without_touching_the_runtime() {
     let cases = [
         (r#"Fight{stage="",times=6}"#, vec!["stage"]),
         (r#"Fight{stage="1-7",times=0}"#, vec!["times"]),
-        (
-            r#"Fight{stage="1-7",medicine=1,stone=1}"#,
-            vec!["medicine", "stone"],
-        ),
         (r#"Fight{stage="1-7",series=11}"#, vec!["series"]),
         ("Recruit", vec!["Recruit"]),
     ];
