@@ -465,20 +465,13 @@ impl ConnectionConfig {
                 "touch_mode" => {
                     connection.touch_mode = parse_touch_mode("connection.touch_mode", value)?
                 }
-                "timeout_seconds" => {
-                    let seconds = value.as_u64().ok_or_else(|| {
-                        ConfigError::invalid(
-                            "connection.timeout_seconds",
-                            "a positive integer",
-                            value,
-                        )
-                    })?;
+                "timeout" | "timeout_seconds" => {
+                    let field = format!("connection.{key}");
+                    let seconds = value
+                        .as_u64()
+                        .ok_or_else(|| ConfigError::invalid(&field, "a positive integer", value))?;
                     if seconds == 0 {
-                        return Err(ConfigError::invalid(
-                            "connection.timeout_seconds",
-                            "a positive integer",
-                            value,
-                        ));
+                        return Err(ConfigError::invalid(&field, "a positive integer", value));
                     }
                     connection.timeout = Duration::from_secs(seconds);
                 }
@@ -516,7 +509,7 @@ impl ConnectionConfig {
         );
         object.insert("config".to_owned(), json!(self.config_name));
         object.insert("touch_mode".to_owned(), json!(self.touch_mode.as_str()));
-        object.insert("timeout_seconds".to_owned(), json!(self.timeout.as_secs()));
+        object.insert("timeout".to_owned(), json!(self.timeout.as_secs()));
         object.insert("kill_adb_on_exit".to_owned(), json!(self.kill_adb_on_exit));
         Value::Object(object)
     }
@@ -958,6 +951,25 @@ mod tests {
     }
 
     #[test]
+    fn v2_timeout_field_is_parsed_and_written() {
+        let config =
+            Config::parse(r#"{"version":2,"connection":{"timeout":12}}"#).expect("valid config");
+        assert_eq!(config.connection.timeout, Duration::from_secs(12));
+
+        let value = config.to_value();
+        assert_eq!(value["connection"]["timeout"], json!(12));
+        assert!(value["connection"].get("timeout_seconds").is_none());
+    }
+
+    #[test]
+    fn v1_timeout_seconds_is_migrated_to_timeout() {
+        let config =
+            Config::parse(r#"{"version":1,"connection":{"timeout_seconds":7}}"#).expect("valid");
+        assert_eq!(config.connection.timeout, Duration::from_secs(7));
+        assert_eq!(config.to_value()["connection"]["timeout"], json!(7));
+    }
+
+    #[test]
     fn clearing_address_history_stays_cleared_after_a_round_trip() {
         let mut config =
             Config::parse(r#"{"connection":{"address":"emulator-5554"}}"#).expect("valid config");
@@ -1152,10 +1164,7 @@ mod tests {
             r#"{"connection":{"timeout_seconds":"30"}}"#,
         ] {
             let error = Config::parse(json).expect_err("invalid timeout must fail");
-            assert!(
-                error.to_string().contains("connection.timeout_seconds"),
-                "{error}"
-            );
+            assert!(error.to_string().contains("connection.timeout"), "{error}");
         }
     }
 
