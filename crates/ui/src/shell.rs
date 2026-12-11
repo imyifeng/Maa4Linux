@@ -237,7 +237,12 @@ impl Shell {
                 .clone()
                 .or_else(|| self.layout_error.clone())
                 .unwrap_or_else(|| ui_kit::t!("runtime.blocked.desc"));
-            self.layout_error = Some(reason);
+            self.layout_error = Some(reason.clone());
+            self.runtime = Some(RuntimeGate::Blocked {
+                path: String::new(),
+                reason,
+                next_step: String::new(),
+            });
             return;
         };
 
@@ -282,10 +287,18 @@ impl Shell {
                     window,
                     cx,
                 );
-                self.layout = RuntimeLayout::resolve(&config, &self.env).ok();
+                match RuntimeLayout::resolve(&config, &self.env) {
+                    Ok(layout) => {
+                        self.layout = Some(layout);
+                        self.layout_error = None;
+                    }
+                    Err(error) => {
+                        self.layout = None;
+                        self.layout_error = Some(format!("cannot resolve paths: {error}"));
+                    }
+                }
                 self.config = Some(config);
                 self.config_error = None;
-                self.layout_error = None;
                 if self.writer.is_none() {
                     self.writer = Some(maa4linux::config::ConfigWriter::spawn(
                         path,
