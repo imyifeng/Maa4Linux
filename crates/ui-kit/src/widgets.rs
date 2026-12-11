@@ -6,11 +6,12 @@
 //! the theme bridge in [`crate::theme`].
 
 pub use gpui_component::{
-    Root, WindowExt,
+    Disableable, Root, WindowExt,
     button::Button,
     checkbox::Checkbox,
     dialog::Dialog,
     input::{Input, InputEvent, InputState},
     notification::Notification,
     select::{SearchableVec, Select, SelectState},
+    switch::Switch,
 };

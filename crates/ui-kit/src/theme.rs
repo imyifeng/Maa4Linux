@@ -395,4 +395,95 @@ mod tests {
         assert_eq!(Mode::parse("light"), Mode::Light);
         assert_eq!(Mode::parse("system"), Mode::Light);
     }
+
+    /// WCAG 2.x relative luminance of an sRGB color.
+    fn luminance(color: gpui::Rgba) -> f32 {
+        let channel = |value: f32| {
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+    }
+
+    /// Alpha-composite `foreground` over an opaque `background`, then return
+    /// the WCAG contrast ratio. Semi-transparent TextSecondary/Tertiary rely on
+    /// this to stay readable.
+    fn contrast_ratio(foreground: Hsla, background: Hsla) -> f32 {
+        let foreground = foreground.to_rgb();
+        let background_color = background.to_rgb();
+        let alpha = foreground.a;
+        let blend =
+            |front: f32, back: f32| ((front * alpha + back * (1.0 - alpha)) * 255.0).round() as u8;
+        let blended = gpui::rgba(u32::from_be_bytes([
+            blend(foreground.r, background_color.r),
+            blend(foreground.g, background_color.g),
+            blend(foreground.b, background_color.b),
+            255,
+        ]));
+        let first = luminance(blended);
+        let second = luminance(background.to_rgb());
+        let (lighter, darker) = if first >= second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    fn assert_contrast(palette: &Palette, foreground: Token, background: Token, minimum: f32) {
+        let ratio = contrast_ratio(palette.get(foreground), palette.get(background));
+        assert!(
+            ratio >= minimum,
+            "{} on {} is {ratio:.2}:1, below {minimum}:1",
+            foreground.name(),
+            background.name()
+        );
+    }
+
+    #[test]
+    fn text_is_readable_on_every_surface_in_both_modes() {
+        for palette in [Palette::light(), Palette::dark()] {
+            for surface in [
+                Token::WindowBg,
+                Token::PanelBg,
+                Token::CardBg,
+                Token::InputBg,
+                Token::TitlebarBg,
+            ] {
+                assert_contrast(&palette, Token::TextPrimary, surface, 7.0);
+                assert_contrast(&palette, Token::TextSecondary, surface, 5.5);
+                assert_contrast(&palette, Token::TextTertiary, surface, 3.8);
+            }
+
+            // Status and log colors are text on the window or a card.
+            for surface in [Token::WindowBg, Token::CardBg] {
+                for foreground in [
+                    Token::Accent,
+                    Token::Success,
+                    Token::Warning,
+                    Token::Error,
+                    Token::LogInfo,
+                    Token::LogWarn,
+                    Token::LogError,
+                    Token::LogDebug,
+                ] {
+                    assert_contrast(&palette, foreground, surface, 3.0);
+                }
+            }
+
+            assert_contrast(&palette, Token::TabActiveText, Token::TabActiveBg, 4.5);
+            assert_contrast(&palette, Token::TabInactiveText, Token::TabInactiveBg, 3.8);
+            assert_contrast(&palette, Token::TitlebarText, Token::TitlebarBg, 7.0);
+            assert_contrast(
+                &palette,
+                Token::TitlebarCloseText,
+                Token::TitlebarCloseHover,
+                4.5,
+            );
+            assert_contrast(&palette, Token::TabActiveText, Token::SwitchOn, 4.5);
+        }
+    }
 }
