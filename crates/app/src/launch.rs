@@ -136,7 +136,7 @@ pub(crate) fn start(
 }
 
 /// Open the core actor for the resolved runtime layout.
-fn spawn_session(config: &Config, layout: &RuntimeLayout) -> Result<Session, AppError> {
+pub(crate) fn spawn_session(config: &Config, layout: &RuntimeLayout) -> Result<Session, AppError> {
     let lib_path = layout
         .core_lib()
         .ok_or_else(|| RuntimeError::MissingLibrary {

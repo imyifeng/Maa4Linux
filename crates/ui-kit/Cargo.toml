@@ -1,0 +1,17 @@
+[package]
+name = "ui-kit"
+description = "Theme tokens, i18n and thin GPUI widgets shared by Maa4Linux views"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "ui_kit"
+path = "src/lib.rs"
+
+[dependencies]
+gpui.workspace = true
+gpui-component.workspace = true
+serde_json.workspace = true

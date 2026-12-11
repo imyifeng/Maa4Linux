@@ -14,6 +14,9 @@ MAA（MaaAssistantArknights）的 Linux 原生客户端：Rust + GPUI，复用�
 - `main` 已锁定：禁止直接 push，**所有改动走 PR**（含文档、配置）
 - 构建产物固定在 `.dev/target`（见 `.cargo/config.toml`），一次性探针放 `.dev/probes/`
 - 验证核心相关改动时用 `.dev/runtime/`（官方 Linux 运行时包，已解包）
+- GUI 自动化（开窗/点击/输入/截图）一律用 `scripts/gui-smoke-labwc.sh`：私有 headless
+  labwc，不碰用户桌面；KDE 专属行为（`app_id`、CSD）用 `scripts/gui-smoke-headless.sh`
+  的嵌套 KWin。两者都禁止在宿主 `DISPLAY=:0` / `wayland-1` 上注入输入
 - 合并方式：squash（保持 main 线性）
 
 ## Commit 格式

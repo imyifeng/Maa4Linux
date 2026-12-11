@@ -2196,8 +2196,8 @@ mod tests {
         connect_ready(&session);
 
         let invalid = TaskSpec::Fight(FightParams {
-            stage: String::new(),
-            times: Some(6),
+            stage: "1-7".to_owned(),
+            times: Some(0),
             ..FightParams::default()
         });
         let reply = session.run(vec![invalid]).expect("session open");

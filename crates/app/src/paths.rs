@@ -52,14 +52,17 @@ impl Env {
 
     /// `~/.config/maa4linux/config.json` unless `XDG_CONFIG_HOME` is set.
     pub fn config_path(&self) -> Result<PathBuf, PathError> {
-        let base = self
-            .config_home
+        Ok(self.config_base()?.join("maa4linux").join("config.json"))
+    }
+
+    /// `$XDG_CONFIG_HOME`, or `~/.config` when the variable is unset.
+    pub fn config_base(&self) -> Result<PathBuf, PathError> {
+        self.config_home
             .clone()
             .or_else(|| self.home.as_ref().map(|home| home.join(".config")))
             .ok_or(PathError::MissingBase {
                 what: "XDG_CONFIG_HOME or HOME",
-            })?;
-        Ok(base.join("maa4linux").join("config.json"))
+            })
     }
 
     /// Data root holding `runtime/`, `user/` and `downloads/`.
