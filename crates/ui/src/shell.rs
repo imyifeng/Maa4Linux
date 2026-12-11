@@ -129,6 +129,7 @@ impl Shell {
                 "−",
                 hover,
                 text,
+                text,
                 |window, _| window.minimize_window(),
             ))
             .child(control_button(
@@ -136,12 +137,14 @@ impl Shell {
                 "□",
                 hover,
                 text,
+                text,
                 |window, _| window.zoom_window(),
             ))
             .child(control_button(
                 "titlebar-close",
                 "✕",
                 close_hover,
+                text,
                 close_text,
                 |window, _| window.remove_window(),
             ))
@@ -250,6 +253,7 @@ fn control_button(
     glyph: &'static str,
     hover_bg: Hsla,
     text: Hsla,
+    hover_text: Hsla,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -263,7 +267,7 @@ fn control_button(
         .text_size(px(14.))
         .text_color(text)
         .cursor_pointer()
-        .hover(move |style| style.bg(hover_bg))
+        .hover(move |style| style.bg(hover_bg).text_color(hover_text))
         .child(glyph)
         .on_click(move |_, window, cx| on_click(window, cx))
 }
