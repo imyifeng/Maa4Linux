@@ -1,7 +1,7 @@
 # 隔离的 GUI 冒烟与截图（Linux）
 
 日期：2026-12-11
-状态：已验证；用于 M1 及后续 UI 票的 agent 自检
+状态：方案一、方案四已验证；方案四是默认的交互式自动化链路
 
 ## 背景
 
@@ -53,9 +53,8 @@ dbus-run-session -- bash -c '
 第一次截图还暴露了 `ui-kit` 的 ARGB/RGBA 字节序 bug（未选中 Tab 文字透明），
 修复后复查通过，说明这条链路足以做视觉回归。
 
-限制：**Wayland 原生窗口的指针/键盘注入没有打通**。KWin 不支持
-`zwlr_virtual_pointer` / `zwp_virtual_keyboard`，`wtype` 对 KWin 无效。
-需要点击/输入时，走方案二（X11 后端 + XTest/xdotool），或把交互留给用户手工验收。
+限制：KWin 不支持 `zwlr_virtual_pointer` / `zwp_virtual_keyboard`，`wtype` 对 KWin
+无效，所以这条链路只能截图。需要点击/输入时用方案四的 labwc。
 
 ## 方案二：Xvfb + 轻量 WM（需要安装，交互最完整）
 
@@ -90,32 +89,54 @@ WAYLAND_DISPLAY=wayland-1 grim shot.png
 - `wtype` 只能发键盘；指针注入需要 `wlrctl`（AUR）或 `ydotool`（uinput/root）；
 - 对 KWin 的 `app_id`、CSD、IME 行为不如方案一贴近真实 KDE。
 
-## 方案四：labwc headless（Wayland 自动输入更完整，需要安装）
+## 方案四：labwc headless（已落地为交互式自动化）
 
-labwc 是 **openbox 风格的 Wayland stacking compositor**，不是 openbox 这个 X11 WM 的
-直接继任者，不能替换方案二里的 openbox。但它基于 wlroots，源码里明确启用了：
+`scripts/gui-smoke-labwc.sh` 在私有 `XDG_RUNTIME_DIR` 里启动 headless labwc，完成
+开窗、截图、点击、输入和拖拽。它不碰宿主 `DISPLAY` / `WAYLAND_DISPLAY`，也不会
+在用户桌面出现窗口；后续 UI 票的自动化验证默认走这条链路。
 
-- `WLR_BACKENDS=headless` 与虚拟输出（`VirtualOutputAdd` / `HEADLESS-X`）；
-- `wlr_screencopy_v1`，所以 `grim` 可用；
-- `zwlr_virtual_pointer_v1` 与 `zwlr_virtual_keyboard_v1`，所以 `wtype` 可发键盘，
-  指针可由 `wlrctl`（AUR）或自写的小客户端注入。
+依赖：`labwc`、`grim`、`wtype`、`wlr-randr`；指针注入还需要 `cc`、`wayland-scanner`
+和 `wayland-client` 头文件（Arch：`pacman -S labwc grim wtype wlr-randr wayland`）。
 
 ```bash
-sudo pacman -S --needed labwc grim wtype
-WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 labwc --socket wayland-test &
-WAYLAND_DISPLAY=wayland-test wlr-randr --output HEADLESS-1 --custom-mode 1280x720
-WAYLAND_DISPLAY=wayland-test ./.dev/target/debug/maa4linux-gui &
-WAYLAND_DISPLAY=wayland-test grim shot.png
-WAYLAND_DISPLAY=wayland-test wtype 'hello'
+scripts/gui-smoke-labwc.sh --wait 2 \
+    --click 486,130 --sleep 1 --shot settings.png \
+    --click 600,326 --type adb-test --shot typed.png
 ```
 
-注意输出名以 `wlr-randr` 实际列出的为准；`wlrctl` 不在 Arch 官方仓库，需要 AUR 或
-源码构建。labwc 测的是 wlroots 行为，不是 KWin；KDE 的 `app_id`、CSD、KWin 规则仍应
-用方案一复核。
+坐标相对输出左上角，按当前 800×600 窗口在 1280×720 会话里的位置；窗口尺寸或
+主题变化后先 `--shot` 看一眼再点。
+
+动作按命令行顺序执行：
+
+- `--click X,Y`：在输出坐标处左键单击；
+- `--drag X1,Y1,X2,Y2`：从起点按下、拖到终点、松开；
+- `--type TEXT` / `--key KEY`：经 `wtype` 发键盘输入；
+- `--sleep SECONDS`：等待渲染或异步动作；
+- `--shot NAME`：截图到 `<out>/NAME.png`（默认 `.dev/gui-smoke/`）。
+
+实现要点：
+
+- labwc 0.20.3 没有 `--socket` 参数；脚本用私有 `XDG_RUNTIME_DIR` 并自动探测
+  `wayland-*` socket（通常是 `wayland-0`）。
+- `WLR_BACKENDS=headless` + `WLR_LIBINPUT_NO_DEVICES=1`，输出名由 `wlr-randr`
+  自动探测，默认设为 1280×720。
+- `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XDG_CACHE_HOME` 全部隔离，labwc 不会读取
+  用户的 `~/.config/labwc`，`MAA4LINUX_DATA_DIR` 也指向临时目录。
+- `wtype` 通过 `zwlr_virtual_keyboard_v1` 发键；指针通过仓库自带的
+  `scripts/wayland/wlr-pointer.c` 注入（`zwlr_virtual_pointer_v1`），不需要 AUR 的
+  `wlrctl`。helper 在脚本运行时用 `wayland-scanner` 现场编译，用完即删。
+- 截图用 `grim -o <output>`，与鼠标/键盘注入共用同一个私有 session。
+
+限制：这套环境是 wlroots，不是 KWin。`app_id`、CSD、KWin 规则等 KDE 专属行为仍要
+用方案一或用户真实会话复核；软件渲染下首帧布局偶尔滞后，交互后复查截图即可。
 
 ## 建议
 
-- **agent 默认**：方案一（零安装、无感、截图够用）。
-- **需要点击/输入的自动化**：方案二 Xvfb；或只自动验证纯逻辑，交互交给用户。
-- **发布前人工验收**：用户自己的 KDE 会话，按 #29 的清单跑一遍。
+- **agent 默认**：方案四（`scripts/gui-smoke-labwc.sh`）。需要点击、输入、拖拽或
+  截图时都用它，全程跑在后台，不干扰用户的 KDE 会话。
+- **KDE 专属验证**：`app_id`、CSD、KWin 规则用方案一（嵌套 KWin，零安装、只能
+  截图）；发布前人工验收仍由用户在自己的 KDE 会话里完成。
+- 方案二（Xvfb）和方案三（sway）保留为备选，不再是默认路径；方案二适合验证 X11
+  后端本身。
 - 任何方案都不要在宿主 `DISPLAY=:0` / `wayland-1` 上注入输入；不要尝试点系统授权弹窗。
