@@ -320,7 +320,7 @@ fn sync_component_theme(cx: &mut App) {
         theme.tab_active_foreground = color(Token::TabActiveText);
         theme.tab_foreground = color(Token::TabInactiveText);
         theme.tab_bar = color(Token::PanelBg);
-        theme.switch = color(Token::SwitchOn);
+        theme.switch = color(Token::SwitchOff);
         theme.switch_thumb = color(Token::TabActiveText);
         theme.selection = color(Token::Accent);
         theme.scrollbar_thumb = color(Token::Border);

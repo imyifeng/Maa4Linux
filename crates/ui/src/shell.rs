@@ -985,6 +985,7 @@ impl Shell {
 
         div()
             .flex_1()
+            .min_h_0()
             .w_full()
             .bg(theme.color(Token::WindowBg))
             .p_4()
